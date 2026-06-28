@@ -7,180 +7,52 @@ import argparse
 import numpy as np
 import threading
 from ioct_sonification_base import BaseIOCTSonification
-from utils.util import get_force_sum_for_frame, load_force_data, handle_video_controls
-from sonification_main import set_sonification_params, sonify_ILM_RPE, sonify_ascan, send_debug_message, start_recording, stop_recording
-from sonification_init import add_ILM_RPE_drivers, sound_model_config_init
+from utils.util import load_force_data, handle_video_controls
+from sonification_main import set_sonification_params, send_debug_message, start_recording, stop_recording, transmitter
 from inference import preprocess_and_segment_bscan
-from settings_sonify import RANGE_PARAMS_ALL
 from needle_tracker import NeedleTracker
 from utils.sim_viz import *
-from mapping import map_physical_params
 from utils.util import *
-from forces import compute_node_magnitudes
 from extrapolate import extract_line, RPE_LABEL, ILM_LABEL
 from utils.processing_utils import kill_process_processing
-from sonification_main import transmitter
 
 class VariableRateIOCTSonifier(BaseIOCTSonification):
+    """Offline (folder-based) physics-based sonifier with dual-rate threading."""
+
     def __init__(self, *, sonification_rate, ilm_rpe_rate, **kwargs):
-        super().__init__(**kwargs)
-        self.sonification_rate = sonification_rate
-        self.ilm_rpe_rate = ilm_rpe_rate
-        self.sonification_state = {
-            'lock': threading.Lock(),
-            'latest_node_magnitudes': None,
-            'latest_current_class': 0,
-            'latest_f_ILM': 0.0,
-            'latest_f_RPE': 0.0,
-            'smoothed_f_ILM': 0.0,
-            'smoothed_f_RPE': 0.0,
-            'sonification_ready': False,
-            'sep_f_components': False,
-            'timer': None,
-            'stop_event': threading.Event(),
-            'sonification_rate': sonification_rate,
-            'ilm_rpe_rate': ilm_rpe_rate,
-            'ilm_rpe_timer': None,
-            'ilm_rpe_stop_event': threading.Event(),
-            'latest_needle_pos': (None, None),
-            'roi_bounds': None,
-            'latest_dist_to_anatomy': float('inf'),
-            'f_ILM_is_active': False,
-            'f_ILM_ramp_counter': 0,
-            'f_ILM_ramp_duration': 1.0,
-        }
-
-    def configure_sonification_state(self):
-        state = self.sonification_state
-        with state['lock']:
-            state['latest_node_magnitudes'] = None
-            state['latest_current_class'] = 0
-            state['latest_f_ILM'] = 0.0
-            state['latest_f_RPE'] = 0.0
-            state['smoothed_f_ILM'] = 0.0
-            state['smoothed_f_RPE'] = 0.0
-            state['sonification_ready'] = False
-            state['sep_f_components'] = self.sep_f_components
-            state['sonification_rate'] = self.sonification_rate
-            state['ilm_rpe_rate'] = self.ilm_rpe_rate
-            state['latest_needle_pos'] = (None, None)
-            state['roi_bounds'] = None
-            state['latest_dist_to_anatomy'] = float('inf')
-            state['f_ILM_is_active'] = False
-            state['f_ILM_ramp_counter'] = 0
-        state['timer'] = None
-        state['ilm_rpe_timer'] = None
-        state['stop_event'].clear()
-        state['ilm_rpe_stop_event'].clear()
-        return state
-
-    def calculate_f_ilm_ramp_intensity(self):
-        with self.sonification_state['lock']:
-            return self.calculate_ramp_intensity(
-                is_active=self.sonification_state['f_ILM_is_active'],
-                ramp_counter=self.sonification_state['f_ILM_ramp_counter'],
-                sonification_rate=self.sonification_state['sonification_rate'],
-                ramp_duration=self.sonification_state['f_ILM_ramp_duration'],
-            )
-
-    def update_f_ilm_ramp_state(self, f_ilm_active):
-        with self.sonification_state['lock']:
-            is_active, ramp_counter = self.update_ramp_state(
-                self.sonification_state['f_ILM_is_active'],
-                self.sonification_state['f_ILM_ramp_counter'],
-                f_ilm_active,
-            )
-            started = f_ilm_active and not self.sonification_state['f_ILM_is_active']
-            stopped = (not f_ilm_active) and self.sonification_state['f_ILM_is_active']
-            self.sonification_state['f_ILM_is_active'] = is_active
-            self.sonification_state['f_ILM_ramp_counter'] = ramp_counter
-
-        if started:
-            print("🔊 f_ILM ramping started - beginning soft")
-        elif stopped:
-            print("🔇 f_ILM ramping stopped - resetting")
-
-    def sonification_timer_callback(self):
-        try:
-            if not self.sonification_state['sonification_ready']:
-                return
-
-            with self.sonification_state['lock']:
-                node_magnitudes = self.sonification_state['latest_node_magnitudes'].copy() if self.sonification_state['latest_node_magnitudes'] is not None else None
-                sep_f_components = self.sonification_state['sep_f_components']
-
-            if node_magnitudes is None:
-                return
-
-            sonify_ascan(forces=node_magnitudes, separate_f_components=sep_f_components)
-        except Exception as e:
-            print(f'❌ Sonification callback error: {str(e)}')
-
-    def ilm_rpe_timer_callback(self):
-        try:
-            if not self.sonification_state['sonification_ready']:
-                return
-
-            with self.sonification_state['lock']:
-                current_class = self.sonification_state['latest_current_class']
-                f_ILM = self.sonification_state['smoothed_f_ILM']
-                f_RPE = self.sonification_state['smoothed_f_RPE']
-                needle_pos = self.sonification_state['latest_needle_pos']
-                roi_bounds = self.sonification_state['roi_bounds']
-                dist_to_anatomy = self.sonification_state['latest_dist_to_anatomy']
-
-            needle_in_roi = False
-            if needle_pos[0] is not None and needle_pos[1] is not None and roi_bounds is not None:
-                x0, y0, side_x, side_y = roi_bounds
-                needle_in_roi = (x0 <= needle_pos[0] <= x0 + side_x and y0 <= needle_pos[1] <= y0 + side_y)
-
-            needle_close_to_anatomy = dist_to_anatomy < 50.0
-
-            if current_class != 0 and (needle_in_roi or needle_close_to_anatomy):
-                f_ILM_should_be_active = abs(f_ILM + f_RPE) > 1
-                self.update_f_ilm_ramp_state(f_ILM_should_be_active)
-
-                if f_ILM_should_be_active:
-                    ramp_intensity = self.calculate_f_ilm_ramp_intensity()
-                    ramped_f_ILM = f_ILM * ramp_intensity
-                    sonify_ILM_RPE(f_ilm=ramped_f_ILM * 3 / 5, f_rpe=0)
-            else:
-                self.update_f_ilm_ramp_state(False)
-        except Exception as e:
-            print(f'❌ ILM/RPE sonification callback error: {str(e)}')
+        super().__init__(sonification_rate=sonification_rate, ilm_rpe_rate=ilm_rpe_rate, **kwargs)
+        self._stop_event = threading.Event()
+        self._ilm_rpe_stop_event = threading.Event()
+        self._timer_thread = None
+        self._ilm_rpe_thread = None
 
     def start_sonification_timer(self):
-        def timer_worker():
-            timer_period = 1.0 / self.sonification_state['sonification_rate']
-            print(f'🎵 Sonification timer started at {self.sonification_state["sonification_rate"]}Hz ({timer_period*1000:.1f}ms period)')
+        self._stop_event.clear()
+        self._ilm_rpe_stop_event.clear()
 
-            while not self.sonification_state['stop_event'].is_set():
-                self.sonification_timer_callback()
-                time.sleep(timer_period)
+        def _worker(callback, rate_hz, stop_event):
+            period = 1.0 / rate_hz
+            print(f'🎵 Timer started at {rate_hz}Hz ({period * 1000:.1f}ms period)')
+            while not stop_event.is_set():
+                callback()
+                time.sleep(period)
 
-        timer_thread = threading.Thread(target=timer_worker, daemon=True)
-        timer_thread.start()
-        self.sonification_state['timer'] = timer_thread
-
-        def ilm_rpe_worker():
-            ilm_rpe_period = 1.0 / self.sonification_state['ilm_rpe_rate']
-            print(f'🎵 ILM/RPE timer started at {self.sonification_state["ilm_rpe_rate"]}Hz ({ilm_rpe_period*1000:.1f}ms period)')
-            while not self.sonification_state['ilm_rpe_stop_event'].is_set():
-                self.ilm_rpe_timer_callback()
-                time.sleep(ilm_rpe_period)
-
-        ilm_rpe_thread = threading.Thread(target=ilm_rpe_worker, daemon=True)
-        ilm_rpe_thread.start()
-        self.sonification_state['ilm_rpe_timer'] = ilm_rpe_thread
-        return timer_thread
+        self._timer_thread = threading.Thread(
+            target=_worker, args=(self.a_scan_callback, self.sonification_rate, self._stop_event), daemon=True,
+        )
+        self._ilm_rpe_thread = threading.Thread(
+            target=_worker, args=(self.ilm_rpe_callback, self.ilm_rpe_rate, self._ilm_rpe_stop_event), daemon=True,
+        )
+        self._timer_thread.start()
+        self._ilm_rpe_thread.start()
 
     def stop_sonification_timer(self):
-        self.sonification_state['stop_event'].set()
-        self.sonification_state['ilm_rpe_stop_event'].set()
-        if self.sonification_state['timer']:
-            self.sonification_state['timer'].join(timeout=1.0)
-        if self.sonification_state['ilm_rpe_timer']:
-            self.sonification_state['ilm_rpe_timer'].join(timeout=1.0)
+        self._stop_event.set()
+        self._ilm_rpe_stop_event.set()
+        if self._timer_thread:
+            self._timer_thread.join(timeout=1.0)
+        if self._ilm_rpe_thread:
+            self._ilm_rpe_thread.join(timeout=1.0)
         print('🎵 Sonification timers stopped')
 
 
@@ -239,7 +111,6 @@ def parameterize_and_sonify_oct(
         target_resolution=target_resolution,
         max_needle_position_jump=max_needle_position_jump,
     )
-    sonification_state = session.configure_sonification_state()
     print(f"🎵 Sonification rate set to {sonification_rate}Hz, ILM/RPE rate set to {ilm_rpe_rate}Hz")
 
     # Load force data
@@ -325,7 +196,6 @@ def parameterize_and_sonify_oct(
     prev_RPE_line = session.prev_RPE_line.copy()
 
     # === DEFORMATION TRACKING INITIALIZATION ===
-    deformation_ref = 5
     JITTER_MAX_HZ = 4.0
 
     
@@ -454,6 +324,7 @@ def parameterize_and_sonify_oct(
     )
     
     print(f"Using {'segmentation' if dynamic_segs else 'template'}-based needle tracking")
+    session.tracker = tracker
     baseline_frame = frame_0.copy()  # Store first frame as baseline for temporal comparison
 
     # === INITIALIZE SPLINE-BASED LINE FITTING ===
@@ -475,34 +346,11 @@ def parameterize_and_sonify_oct(
 
     frame_last = None
 
-    ex_scale = 1
     audio_started = False  # Flag to track audio recording state
-    frame_deformation_history = []
-    deformation_norm = 0
-    f_ILM, f_RPE = 0.0, 0.0
-    
-    # Smoothing parameters for f_ILM and f_RPE
-    f_smoothing_alpha = 0.2  # Lower = more smoothing (0.1 = heavy smoothing, 0.5 = light smoothing)
-    
-    def smooth_f_values(new_f_ILM, new_f_RPE):
-        """Apply exponential moving average smoothing to f_ILM and f_RPE"""
-        smoothed_f_ilm, smoothed_f_rpe = session.smooth_force_values(
-            new_f_ILM,
-            new_f_RPE,
-            alpha=f_smoothing_alpha,
-        )
-        with sonification_state['lock']:
-            sonification_state['smoothed_f_ILM'] = smoothed_f_ilm
-            sonification_state['smoothed_f_RPE'] = smoothed_f_rpe
-    
-    # Running median filter for deformation-based sonification
-    deformation_history = []  # Store recent deformation values for median calculation
-    median_filter_size = 30   # Number of frames to consider for median
-    
+
     # Start sonification timer before main loop
     session.start_sonification_timer()
     print("🎵 Sonification timer started - audio synthesis separated from video processing")
-    class2_mask = session.class2_mask
     
     while index < len(frame_files):
         frame_file, frame = session.load_frame_at_index(folder, frame_files, index)
@@ -527,248 +375,51 @@ def parameterize_and_sonify_oct(
                 cls_to_use=(4 if separate_ilm else 2),
             )
         
-        frame_file = os.path.join(folder, frame_files[index])
-        tracked_tip, max_val = tracker.update(frame, segmentation_map=seg_img_current)
-        
-        needle_tip_pos = session.filter_tracked_tip(
-            tracked_tip,
-            max_jump=max_needle_position_jump,
+        # === PER-FRAME SONIFICATION PROCESSING ===
+        result = session.process_frame_once(
+            frame,
+            seg_img_current,
+            prev_class=prev_class,
+            frame_index=index,
+            spline_every_n=3,
+            f_ilm_scale=1.0 if "injection" in folder.lower() else 0.05,
         )
-        if needle_tip_pos is None:
-            needle_tip_pos = (None, None)
 
-        if debug:
-            if needle_tip_pos[0] is not None and needle_tip_pos[1] is not None:
-                cv2.circle(frame, (int(needle_tip_pos[0]), int(needle_tip_pos[1])), 8, (0, 255, 0), 2)
-                cv2.putText(frame, f"Tip: ({needle_tip_pos[0]:.1f}, {needle_tip_pos[1]:.1f})", 
-                           (int(needle_tip_pos[0]) + 10, int(needle_tip_pos[1]) - 10), 
-                           cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
+        if debug and result.needle_tip_pos[0] is not None:
+            cv2.circle(frame, (int(result.needle_tip_pos[0]), int(result.needle_tip_pos[1])), 8, (0, 255, 0), 2)
+            cv2.putText(frame, f"Tip: ({result.needle_tip_pos[0]:.1f}, {result.needle_tip_pos[1]:.1f})",
+                       (int(result.needle_tip_pos[0]) + 10, int(result.needle_tip_pos[1]) - 10),
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1)
 
-        closest_node_pos, closest_node_index, dist, current_class = session.find_closest_node_and_class(
-            needle_tip_pos,
-            rotated_patch_centers,
-            patch_centers_class,
-        )
-        
-        if closest_node_index is not None and debug:
-            cv2.circle(frame, (int(closest_node_pos[0]), int(closest_node_pos[1])), 6, (0, 255, 0), 2)
-        
-        class_changed = (prev_class is not None and current_class != prev_class 
-                        and [prev_class, current_class] != [4,2] 
-                        )
-        if class_changed and current_class == 4 and prev_class == 0:
-            snapped_pos, snapped_index, snapped_dist = session.snap_to_nearest_class_row(
-                needle_tip_pos,
-                rotated_patch_centers,
-                class2_mask,
-            )
-            if snapped_index is not None:
-                row = snapped_index[0]
-                closest_node_index = snapped_index
-                closest_node_pos = snapped_pos
-                current_class = 2
-                dist = snapped_dist
-                print(f"⚠️  Class 0→4 jump detected — snapped to nearest ILM (class 2) node at row {row}")
-
-        force_info = get_force_sum_for_frame(force_data, index)
-            
-        # Compute needle tip speed as force proxy if force_info is None
-        needle_speed = 0.0
-        velocity_x = 0.0  # Initialize for use in force proxy calculation
-        velocity_y = 0.0  # Initialize for use in force proxy calculation
-            
-        if session.prev_needle_pos_for_speed is not None and needle_tip_pos[0] is not None:
-            prev_pos = session.prev_needle_pos_for_speed
-            if prev_pos[0] is not None:
-                # Calculate velocity (pixels per frame)
-                velocity_x = needle_tip_pos[0] - prev_pos[0]
-                velocity_y = needle_tip_pos[1] - prev_pos[1]
-                needle_speed = np.sqrt(velocity_x**2 + velocity_y**2)
-                    
-                # Display speed info if no force data available
-                if force_info is None and debug:
-                    cv2.putText(frame, f"Needle Speed: {needle_speed:.2f} px/frame", 
-                                (10, frame.shape[0] - 60), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 100, 0), 2)
-                    cv2.putText(frame, f"Velocity: ({velocity_x:.1f}, {velocity_y:.1f})", 
-                                (10, frame.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 100, 0), 2)
-            
-        # Store current position for next frame
-        session.prev_needle_pos_for_speed = needle_tip_pos
-        
-        # === BACKGROUND SPLINE-BASED LINE FITTING ===
-        # Submit spline fitting task every 5 frames (non-blocking)
-        if remap_with_segmentation and index % 3 == 0 and seg_img_current is not None:
-            task_queued = session.queue_spline_task(index, seg_img_current)
-            if debug and task_queued:
-                print(f"📤 Frame {index}: Submitted spline fitting task to background thread")
-            if debug and not task_queued:
-                print(f"⚠️  Frame {index}: Spline fitting queue full, skipping this frame")
-        
-        # Check for completed spline fitting results (non-blocking)
-        for result in session.collect_recent_spline_results(index, max_age=10):
-            result_frame = result['frame_index']
-            seg_img_current = result['fitted_seg']
-            
-            spline_prior_lines = [result['updated_lines']['ILM'].copy(), result['updated_lines']['RPE'].copy()]
-            ILM_line, RPE_line = spline_prior_lines
-                    
-            if debug:
-                print(f"📥 Frame {index}: Applied spline result from frame {result_frame}")
-                print(f"   RPE confidence: {result['confidences']['RPE']:.3f}")
-                print(f"   ILM confidence: {result['confidences']['ILM']:.3f}")
-            
-            node_update_rate = 0.99
-            rotated_patch_centers, ILM_line, RPE_line, confidence = session.apply_spline_result_to_patch_centers(
-                result,
-                rotated_patch_centers,
-                node_info,
-                current_class,
-                gamma=node_update_rate,
-            )
-
-            if np.isnan(confidence):
-                confidence = 0.5
-                print(f"⚠️  NaN confidence detected, using default 0.5")
-            
-            # Apply confidence-based adjustments for all classes except background (0)
-            if use_confidence_weights:
-                C_min = 0.5
-                print(global_confidence )
-                u = np.clip((C_min - global_confidence) / C_min, 0.0, 1.0)
-                ex_scale = max(0.2, (1 - u)**2) 
-                mult = 1 + (20 * u**2)  
-                mult = min(mult, 20.0)  
-                
-                jitter_rate = u**2 * JITTER_MAX_HZ
-                jitter_amplitude = 0.1 + u * 0.8
-                jitter_cutoff = 0.2 + u * 0.3
-                
-                transmitter.oscTransmittProc_SetJitter(jitter_rate, jitter_amplitude, jitter_cutoff)
-            # === DEFORMATION-BASED MEASUREMENT IN ROTATED FRAME ===
-            rotated_seg = result['fitted_seg']
-            if M_t is not None:
-                rotated_seg = cv2.warpAffine(rotated_seg, M_t, (rotated_seg.shape[1], rotated_seg.shape[0]), flags=cv2.INTER_NEAREST)
-            
-            ILM_line_rotated = extract_line(rotated_seg, ILM_LABEL)
-            RPE_line_rotated = extract_line(rotated_seg, RPE_LABEL)
-            
-            # Calculate thickness in rotated (horizontal-tissue) coordinate system
-            current_thickness_rotated = RPE_line_rotated - ILM_line_rotated
-            
-            # Transform needle tip position to rotated coordinates for consistent window calculation
-            if needle_tip_pos[0] is not None and M_t is not None:
-                needle_point = np.array([[needle_tip_pos[0], needle_tip_pos[1]]], dtype=np.float32)
-                needle_rotated = cv2.transform(needle_point.reshape(1, 1, 2), M_t).reshape(2)
-                needle_x_rotated = int(needle_rotated[0])
-            else:
-                needle_x_rotated = int(needle_tip_pos[0]) if needle_tip_pos[0] is not None else 40
-            
-            # Use rotated coordinates for window calculation
-            context_window = 40
-            needle_window_rotated = [needle_x_rotated - context_window, needle_x_rotated + context_window]
-            needle_window_rotated[0] = max(0, needle_window_rotated[0])
-            needle_window_rotated[1] = min(len(ILM_line_rotated), needle_window_rotated[1])
-            
-            # Compute separate ILM and RPE boundary changes in rotated frame
-            delta_ILM, delta_RPE = None, None
-            if thickness_statistic == 'median':
-                delta_ILM = np.nanmedian(np.abs(ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-                delta_RPE = np.nanmedian(np.abs(RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-            elif thickness_statistic == 'mean':
-                delta_ILM = np.nanmean(np.abs(ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-                delta_RPE = np.nanmean(np.abs(RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-            elif thickness_statistic == 'max':
-                delta_ILM = np.nanmax(np.abs(ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-                delta_RPE = np.nanmax(np.abs(RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-            elif thickness_statistic == '95th_percentile':
-                delta_ILM = np.nanpercentile(np.abs(ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_ILM_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]), 95)
-                delta_RPE = np.nanpercentile(np.abs(RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_RPE_line_rotated[needle_window_rotated[0]:needle_window_rotated[1]]), 95)
-            
-            if np.isnan(delta_ILM):
-                delta_ILM = 0.0
-            if np.isnan(delta_RPE):
-                delta_RPE = 0.0
-            
-            delta_thickness_rotated = np.nanmedian(np.abs(current_thickness_rotated[needle_window_rotated[0]:needle_window_rotated[1]] - prev_thickness_rotated[needle_window_rotated[0]:needle_window_rotated[1]]))
-            if np.isnan(delta_thickness_rotated):
-                delta_thickness_rotated = 0.0
-            
-            deformation_raw = 1.0 * delta_thickness_rotated
-
-            if current_class == 0:
-                deformation_history.append(deformation_raw)
-                if len(deformation_history) > median_filter_size:
-                    deformation_history = deformation_history[-median_filter_size:]
-                if debug and deformation_raw > 0.1:
-                    print(f"📊 Baseline deformation recorded: {deformation_raw:.3f} (history size: {len(deformation_history)})")
-            
-            if len(deformation_history) >= 5:
-                current_median = np.median(deformation_history)
-                threshold_multiplier = 1.2
-                calculated_threshold = current_median * threshold_multiplier
-                
-                min_threshold = 0.3
-                sonification_threshold = max(calculated_threshold, min_threshold)
-                
-                if deformation_raw > sonification_threshold and current_class != 0:
-                    f_ILM = -np.clip(deformation_raw, 0, 2)
-                    print(f"🎵 f_ILM TRIGGERED (rotated): deformation={deformation_raw:.3f} > threshold={sonification_threshold:.3f} (baseline_median={current_median:.3f})")
-                else:
-                    f_ILM = 0.0
-                    if current_class != 0 and deformation_raw > 0.1:
-                        print(f"🔇 f_ILM FILTERED (rotated): deformation={deformation_raw:.3f} <= threshold={sonification_threshold:.3f} (baseline_median={current_median:.3f})")
-                
-                if current_median < 0.1 and debug:
-                    print(f"⚠️  Low baseline detected: median={current_median:.3f}, using min_threshold={min_threshold:.3f}")
-            else:
-                f_ILM = -np.clip(deformation_raw, 0, 2) if deformation_raw > 0.5 and current_class != 0 else 0.0
-                if len(deformation_history) < 5 and current_class == 0:
-                    print(f"📈 Collecting baseline data: {len(deformation_history)}/5 samples needed")
-            if "injection" not in folder.lower():
-                f_ILM *= 0.05
-            
-            prev_thickness_rotated = current_thickness_rotated.copy()
-            prev_ILM_line_rotated = ILM_line_rotated.copy()
-            prev_RPE_line_rotated = RPE_line_rotated.copy()
-        
-        magnitudes = np.ones_like([0,0,0]) * 1 * (20/sonification_rate) * scales[current_class] # TEMPORARY FIX TO CONSTANT FORCE FOR TESTING
-        
-        
-        deflection_scaling = 1.0
-
-        # Spread forces across nodes
-        node_magnitudes = compute_node_magnitudes(num_nodes_y, magnitudes,
-                                                closest_node_index, dist, deflection_scaling, sigma=3)
-
-        # Handle class transitions
-        if class_changed:
-            print(f"⚡ Class change detected: {prev_class} → {current_class}")
-            node_magnitudes *= 2.0
+        if result.class_changed:
+            print(f"⚡ Class change detected: {prev_class} → {result.current_class}")
             class_changes_log.append(
                 session.create_class_change_record(
-                    index,
-                    prev_class,
-                    current_class,
-                    needle_tip_pos,
-                    sonification_start_time,
+                    index, prev_class, result.current_class, result.needle_tip_pos, sonification_start_time,
                 )
             )
-            
-        prev_class = current_class
-        
-        # Update sonification state thread-safely (sonification happens on timer)
-        with sonification_state['lock']:
-            sonification_state['latest_node_magnitudes'] = node_magnitudes.copy()
-            sonification_state['latest_current_class'] = current_class
-            sonification_state['latest_f_ILM'] = f_ILM
-            sonification_state['latest_f_RPE'] = f_RPE
-            sonification_state['latest_needle_pos'] = needle_tip_pos
-            sonification_state['roi_bounds'] = (x0, y0, side_x, side_y) if 'x0' in locals() else None
-            sonification_state['latest_dist_to_anatomy'] = abs(dist) if dist != 0 else float('inf')
-            sonification_state['sonification_ready'] = True  # Mark that we have valid data
-        
-        # Apply smoothing to f_ILM and f_RPE outside the lock to avoid deadlock
-        smooth_f_values(f_ILM, f_RPE)
+
+        prev_class = result.current_class
+
+        # Confidence-based jitter (caller-specific)
+        if use_confidence_weights:
+            C_min = 0.5
+            u = np.clip((C_min - global_confidence) / C_min, 0.0, 1.0)
+            transmitter.oscTransmittProc_SetJitter(u**2 * JITTER_MAX_HZ, 0.1 + u * 0.8, 0.2 + u * 0.3)
+
+        smoothed_f_ilm, smoothed_f_rpe = session.smooth_force_values(result.f_ilm, result.f_rpe, alpha=0.2)
+        session.live_state.update(
+            node_magnitudes=result.node_magnitudes,
+            current_class=result.current_class,
+            f_ilm=result.f_ilm,
+            f_rpe=result.f_rpe,
+            smoothed_f_ilm=smoothed_f_ilm,
+            smoothed_f_rpe=smoothed_f_rpe,
+            needle_pos=result.needle_tip_pos,
+            roi_bounds=(x0, y0, side_x, side_y),
+            dist_to_anatomy=abs(result.dist) if result.dist != 0 else float("inf"),
+            ready=True,
+        )
         
         ## Other frame info for debugging
         # draw_information(frame,

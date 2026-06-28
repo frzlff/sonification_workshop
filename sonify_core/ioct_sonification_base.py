@@ -1,14 +1,18 @@
+from __future__ import annotations
+
 import copy
 import os
 import queue
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
 
+from deformation import DeformationTracker
 from extrapolate import (
     ILM_LABEL,
     RPE_LABEL,
@@ -19,10 +23,13 @@ from extrapolate import (
     extrapolate_rpe_and_ilm,
     update_fitted_line,
 )
+from forces import compute_node_magnitudes
 from mapping import map_physical_params
 from settings_sonify import RANGE_PARAMS_ALL
 from segmentation.segment_bscan import extrapolate_retina, thicken_rpe_down
 from sonification_init import add_ILM_RPE_drivers, sound_model_config_init
+from sonification_main import sonify_ascan, sonify_ILM_RPE
+from sonification_state import LiveSonificationState
 from utils.util import (
     adjust_roi,
     compute_and_rotate_patch_centers,
@@ -84,6 +91,18 @@ class SoundModelSetup:
     stiffnesses: np.ndarray
     damping: np.ndarray
     node_info: list
+
+
+@dataclass
+class PerFrameResult:
+    """Return value of BaseIOCTSonification.process_frame_once()."""
+    node_magnitudes: np.ndarray
+    current_class: int
+    f_ilm: float
+    f_rpe: float
+    needle_tip_pos: Tuple[Optional[float], Optional[float]]
+    dist: float
+    class_changed: bool
 
 
 def spline_fitting_worker(input_queue, output_queue, stop_event=None, debug=False):
@@ -155,6 +174,8 @@ class BaseIOCTSonification:
         use_confidence_weights=True,
         target_resolution=None,
         max_needle_position_jump=100.0,
+        sonification_rate: float = 25.0,
+        ilm_rpe_rate: float = 12.0,
     ):
         self.num_nodes_x = num_nodes_x
         self.num_nodes_y = num_nodes_y
@@ -170,6 +191,8 @@ class BaseIOCTSonification:
         self.use_confidence_weights = use_confidence_weights
         self.target_resolution = target_resolution
         self.max_needle_position_jump = max_needle_position_jump
+        self.sonification_rate = sonification_rate
+        self.ilm_rpe_rate = ilm_rpe_rate
 
         self.scale_x = 1.0
         self.scale_y = 1.0
@@ -178,6 +201,7 @@ class BaseIOCTSonification:
         self.prev_thickness = None
         self.prev_ILM_line = None
         self.prev_RPE_line = None
+        self._prev_thickness_rotated = None
         self.prev_tip_pos = None
         self.prev_needle_pos_for_speed = None
         self.prev_def_amount = 0
@@ -195,6 +219,17 @@ class BaseIOCTSonification:
         self.spline_output_queue = None
         self.spline_stop_event = None
         self.spline_thread = None
+
+        # Shared per-frame processing state
+        self.tracker = None
+        self.live_state = LiveSonificationState()
+        self.deformation_tracker = DeformationTracker()
+
+        # ILM ramp state (used by ilm_rpe_callback)
+        self._f_ilm_is_active: bool = False
+        self._f_ilm_ramp_counter: int = 0
+        self._f_ilm_ramp_duration: float = 1.0
+        self._ilm_rpe_gain: float = 0.4   # fraction of ramped f_ILM sent to synth
 
     def log_info(self, message):
         logger = self._get_logger()
@@ -1036,6 +1071,170 @@ class BaseIOCTSonification:
         if not requested_active and current_active:
             return False, 0
         return False, ramp_counter
+
+    # ------------------------------------------------------------------
+    # Shared per-frame pipeline
+    # ------------------------------------------------------------------
+
+    def process_frame_once(
+        self,
+        frame: np.ndarray,
+        seg_img: np.ndarray,
+        *,
+        prev_class: Optional[int],
+        frame_index: int,
+        spline_every_n: int = 2,
+        thickness_window_half: int = 40,
+        f_ilm_scale: float = 1.0,
+    ) -> PerFrameResult:
+        """
+        Run one frame through the full per-frame sonification pipeline.
+
+        Reads from:  self.tracker, self.rotated_patch_centers,
+                     self.patch_centers_class, self.class2_mask,
+                     self.node_info, self.deformation_tracker,
+                     self.prev_thickness, self._prev_thickness_rotated, self.M
+        Writes to:   self.prev_thickness, self._prev_thickness_rotated,
+                     self.prev_ILM_line, self.prev_RPE_line,
+                     self.rotated_patch_centers
+        """
+        # --- Needle tracking ---
+        tracked_tip, _ = self.tracker.update(frame, segmentation_map=seg_img)
+        needle_tip_pos = self.filter_tracked_tip(tracked_tip, max_jump=self.max_needle_position_jump)
+        if needle_tip_pos is None:
+            needle_tip_pos = (frame.shape[1] // 2, 0)
+
+        # --- Closest node + anatomical class ---
+        _, closest_node_index, dist, current_class = self.find_closest_node_and_class(
+            needle_tip_pos, self.rotated_patch_centers, self.patch_centers_class,
+        )
+
+        # --- Snap class-0 → class-4 jumps to nearest ILM node ---
+        class_changed = (
+            prev_class is not None
+            and current_class != prev_class
+            and [prev_class, current_class] != [4, 2]
+        )
+        if class_changed and current_class == 4 and prev_class == 0:
+            snapped_pos, snapped_index, snapped_dist = self.snap_to_nearest_class_row(
+                needle_tip_pos, self.rotated_patch_centers, self.class2_mask,
+            )
+            if snapped_index is not None:
+                closest_node_index = snapped_index
+                current_class = 2
+                dist = snapped_dist
+
+        # --- Background spline fitting ---
+        if frame_index % spline_every_n == 0:
+            self.queue_spline_task(frame_index, seg_img)
+
+        # --- Deformation from spline results ---
+        f_ilm = 0.0
+        for result in self.collect_recent_spline_results(frame_index, max_age=10):
+            self.rotated_patch_centers, ilm_line, rpe_line, _ = self.apply_spline_result_to_patch_centers(
+                result, self.rotated_patch_centers, self.node_info, current_class, gamma=0.999,
+            )
+
+            # Prefer rotated-frame thickness when the rotation matrix is known —
+            # it gives a tissue-horizontal measurement invariant to needle tilt.
+            if self.M is not None:
+                fitted_rot = cv2.warpAffine(
+                    result["fitted_seg"], self.M,
+                    (result["fitted_seg"].shape[1], result["fitted_seg"].shape[0]),
+                    flags=cv2.INTER_NEAREST,
+                )
+                current_thickness = extract_line(fitted_rot, RPE_LABEL) - extract_line(fitted_rot, ILM_LABEL)
+                ref_thickness = self._prev_thickness_rotated
+
+                if needle_tip_pos[0] is not None:
+                    pt = np.array([[[needle_tip_pos[0], needle_tip_pos[1]]]], dtype=np.float32)
+                    rx = int(cv2.transform(pt, self.M).reshape(2)[0])
+                else:
+                    rx = thickness_window_half
+                w = (max(0, rx - thickness_window_half), min(len(current_thickness), rx + thickness_window_half))
+            else:
+                current_thickness = rpe_line - ilm_line
+                ref_thickness = self.prev_thickness
+                cx = int(np.clip(needle_tip_pos[0], 0, seg_img.shape[1] - 1)) if needle_tip_pos[0] is not None else thickness_window_half
+                w = (max(0, cx - thickness_window_half), min(seg_img.shape[1], cx + thickness_window_half))
+
+            f_ilm = self.deformation_tracker.update(current_thickness, ref_thickness, w, current_class)
+            f_ilm *= f_ilm_scale
+
+            self._prev_thickness_rotated = current_thickness.copy()
+            self.prev_thickness = (rpe_line - ilm_line).copy()
+            self.prev_ILM_line = ilm_line.copy()
+            self.prev_RPE_line = rpe_line.copy()
+
+        # --- Force magnitudes ---
+        base_mag = (20.0 / self.sonification_rate) * float(self.scales[current_class])
+        magnitudes = np.ones(3, dtype=np.float32) * base_mag
+        node_magnitudes = compute_node_magnitudes(
+            self.num_nodes_y, magnitudes, closest_node_index, dist, 1.0, sigma=3,
+        )
+        if class_changed:
+            node_magnitudes *= 2.0
+
+        return PerFrameResult(
+            node_magnitudes=node_magnitudes,
+            current_class=current_class,
+            f_ilm=f_ilm,
+            f_rpe=0.0,
+            needle_tip_pos=needle_tip_pos,
+            dist=dist,
+            class_changed=class_changed,
+        )
+
+    # ------------------------------------------------------------------
+    # Shared audio-playback callbacks (wired up differently per subclass)
+    # ------------------------------------------------------------------
+
+    def a_scan_callback(self) -> None:
+        """Drive the physics model with A-scan forces. Call at sonification_rate Hz."""
+        node_magnitudes, ready = self.live_state.read_for_ascan()
+        if not ready or node_magnitudes is None:
+            return
+        try:
+            sonify_ascan(forces=node_magnitudes, separate_f_components=self.sep_f_components)
+        except Exception as exc:
+            self.log_error(f"A-scan callback error: {exc}")
+
+    def ilm_rpe_callback(self) -> None:
+        """Drive ILM/RPE boundary excitation. Call at ilm_rpe_rate Hz."""
+        current_class, f_ilm, f_rpe, needle_pos, roi_bounds, dist, ready = self.live_state.read_for_ilm_rpe()
+        if not ready:
+            return
+
+        needle_in_roi = False
+        if needle_pos[0] is not None and roi_bounds is not None:
+            x0, y0, sx, sy = roi_bounds
+            needle_in_roi = x0 <= needle_pos[0] <= x0 + sx and y0 <= needle_pos[1] <= y0 + sy
+        needle_close = dist < 50.0
+
+        if not (needle_in_roi or needle_close):
+            self.live_state.update(smoothed_f_ilm=0.0, smoothed_f_rpe=0.0)
+            return
+
+        try:
+            if current_class != 0:
+                active = abs(f_ilm + f_rpe) > 1
+                self._f_ilm_is_active, self._f_ilm_ramp_counter = self.update_ramp_state(
+                    self._f_ilm_is_active, self._f_ilm_ramp_counter, active,
+                )
+                if active:
+                    ramp = self.calculate_ramp_intensity(
+                        is_active=self._f_ilm_is_active,
+                        ramp_counter=self._f_ilm_ramp_counter,
+                        sonification_rate=self.sonification_rate,
+                        ramp_duration=self._f_ilm_ramp_duration,
+                    )
+                    sonify_ILM_RPE(f_ilm=f_ilm * ramp * self._ilm_rpe_gain, f_rpe=0)
+            else:
+                self._f_ilm_is_active, self._f_ilm_ramp_counter = self.update_ramp_state(
+                    self._f_ilm_is_active, self._f_ilm_ramp_counter, False,
+                )
+        except Exception as exc:
+            self.log_error(f"ILM/RPE callback error: {exc}")
 
     @staticmethod
     def create_class_change_record(frame_index, prev_class, current_class, needle_tip_pos, start_time):
