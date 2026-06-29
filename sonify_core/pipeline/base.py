@@ -12,8 +12,8 @@ from typing import Optional, Tuple
 import cv2
 import numpy as np
 
-from deformation import DeformationTracker
-from extrapolate import (
+from pipeline.deformation import DeformationTracker
+from tracking.extrapolate import (
     ILM_LABEL,
     RPE_LABEL,
     calculate_target_thickness,
@@ -23,13 +23,13 @@ from extrapolate import (
     extrapolate_rpe_and_ilm,
     update_fitted_line,
 )
-from forces import compute_node_magnitudes
-from mapping import map_physical_params
+from tracking.forces import compute_node_magnitudes
+from tracking.mapping import map_physical_params
 from settings_sonify import RANGE_PARAMS_ALL
 from segmentation.segment_bscan import extrapolate_retina, thicken_rpe_down
-from sonification_init import add_ILM_RPE_drivers, sound_model_config_init
-from sonification_main import sonify_ascan, sonify_ILM_RPE
-from sonification_state import LiveSonificationState
+from pipeline.init import add_ILM_RPE_drivers, sound_model_config_init
+from osc_communication.sonification_main import sonify_ascan, sonify_ILM_RPE
+from pipeline.state import LiveSonificationState
 from utils.util import (
     adjust_roi,
     compute_and_rotate_patch_centers,

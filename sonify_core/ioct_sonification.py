@@ -6,14 +6,14 @@ import os
 import argparse
 import numpy as np
 import threading
-from ioct_sonification_base import BaseIOCTSonification
+from pipeline.base import BaseIOCTSonification
 from utils.util import load_force_data, handle_video_controls
-from sonification_main import set_sonification_params, send_debug_message, start_recording, stop_recording, transmitter
-from inference import preprocess_and_segment_bscan
-from needle_tracker import NeedleTracker
+from osc_communication.sonification_main import set_sonification_params, send_debug_message, start_recording, stop_recording, transmitter
+from segmentation.inference import preprocess_and_segment_bscan
+from tracking.needle_tracker import NeedleTracker
 from utils.sim_viz import *
 from utils.util import *
-from extrapolate import extract_line, RPE_LABEL, ILM_LABEL
+from tracking.extrapolate import extract_line, RPE_LABEL, ILM_LABEL
 from utils.processing_utils import kill_process_processing
 
 class VariableRateIOCTSonifier(BaseIOCTSonification):

@@ -31,13 +31,13 @@ from rclpy.node import Node
 from sensor_msgs.msg import Image
 from cv_bridge import CvBridge
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from ioct_sonification_base import BaseIOCTSonification
+from pipeline.base import BaseIOCTSonification
 from segmentation.segmentation_utils import remap_segs
 
 # Sonification imports
-from sonification_main import set_sonification_params, send_debug_message, start_recording, stop_recording
+from osc_communication.sonification_main import set_sonification_params, send_debug_message, start_recording, stop_recording
 from segmentation.segment_bscan import extrapolate_retina
-from needle_tracker import NeedleTracker
+from tracking.needle_tracker import NeedleTracker
 from utils.sim_viz import *
 from utils.util import *
 

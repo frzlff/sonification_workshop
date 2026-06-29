@@ -9,9 +9,9 @@ import cv2
 import numpy as np
 
 from ace.postprocess_ace import postprocess_ace
-from inference import preprocess_and_segment_bscan
-from ioct_sonification_base import BaseIOCTSonification
-from needle_tracker import NeedleTracker
+from segmentation.inference import preprocess_and_segment_bscan
+from pipeline.base import BaseIOCTSonification
+from tracking.needle_tracker import NeedleTracker
 from segmentation.segment_bscan import extrapolate_retina
 from utils.sim_viz import (
     SonificationConfig,
@@ -21,7 +21,7 @@ from utils.sim_viz import (
 from utils.util import handle_video_controls
 
 try:
-    from distance_son import DistanceBasedSonification, SCRecorder
+    from osc_communication.distance_son import DistanceBasedSonification, SCRecorder
 
     AUDIO_AVAILABLE = True
 except ImportError:
@@ -36,7 +36,7 @@ sonification = None
 
 def send_debug_message(message):
     try:
-        from sonification_main import send_debug_message as debug_sender
+        from osc_communication.sonification_main import send_debug_message as debug_sender
 
         debug_sender(message)
     except Exception:
