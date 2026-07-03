@@ -7,7 +7,6 @@
 sonify_core/lib
 /processing_sonobox_2
 /checkpoints
-/BScanSeg
 /OCT_Force_Dataset
 /OCT_Force_Dataset_Processed
 /data_sample_injection
@@ -60,7 +59,6 @@ old_projects/
 sonify_core/old_projects/
 processing_sonobox/linux-amd64/
 processing_sonobox/code/
-*.onnx
 *.pth
 *.pt
 *.ckpt
