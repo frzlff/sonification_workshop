@@ -1,11 +1,12 @@
 import argparse
+from pathlib import Path
 import onnxruntime as ort
 import numpy as np
 import os
 import cv2
 
 
-ONNX_PATH = "../BScanSeg/BScanSeg/data/segmentation.onnx"
+ONNX_PATH = Path(__file__).parents[2] / "BScanSeg/BScanSeg/data/segmentation.onnx"
 IMG_PATH = ""
 
 session = ort.InferenceSession(ONNX_PATH)

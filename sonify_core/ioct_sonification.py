@@ -1,4 +1,6 @@
+from pathlib import Path
 import subprocess
+import shutil
 import time
 from time import sleep
 import cv2
@@ -15,6 +17,57 @@ from utils.sim_viz import *
 from utils.util import *
 from tracking.extrapolate import extract_line, RPE_LABEL, ILM_LABEL
 from utils.processing_utils import kill_process_processing
+from psychoacoustics.transition_cues import (
+    play_cue1, play_cue2, synthesize_sonobox_matched_cues,
+    synthesize_proximity_cue, parse_cue_types,
+)
+from psychoacoustics.proximity_cues import (
+    signed_distances_to_boundaries, classify_region, map_rpe_relative_pulse_rate,
+)
+
+def _mux_video_audio(video_path: str, audio_path: str, output_path: str) -> None:
+    """Mux a silent video with an audio track using ffmpeg."""
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-i", audio_path,
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-shortest",
+            output_path,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _repair_wav_header(path: str, search_window: int = 4096) -> None:
+    """
+    Defensive fixup for a SonoBox recording whose WAV header isn't at offset 0
+    — observed occasionally (root cause not fully isolated; Minim's WavWriter
+    is third-party/compiled). The file otherwise looks well-formed once the
+    real 'RIFF....WAVE' header is found, just preceded by some stray bytes,
+    so strip everything before it. No-op if the file already starts cleanly.
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(search_window)
+        if head[:4] == b"RIFF":
+            return
+        idx = head.find(b"RIFF")
+        if idx <= 0:
+            print(f"⚠️  {path} doesn't start with RIFF and no header found in the first {search_window} bytes; leaving as-is")
+            return
+        print(f"🔧 Repairing WAV header in {path} (stripping {idx} leading bytes before RIFF)")
+        with open(path, "rb") as f:
+            data = f.read()
+        with open(path, "wb") as f:
+            f.write(data[idx:])
+    except Exception as e:
+        print(f"⚠️  Could not check/repair WAV header for {path}: {e}")
+
 
 class VariableRateIOCTSonifier(BaseIOCTSonification):
     """Offline (folder-based) physics-based sonifier with dual-rate threading."""
@@ -26,22 +79,36 @@ class VariableRateIOCTSonifier(BaseIOCTSonification):
         self._timer_thread = None
         self._ilm_rpe_thread = None
 
-    def start_sonification_timer(self):
+    def start_sonification_timer(self, *, ascan_rate_provider=None):
+        """
+        ascan_rate_provider: optional callable returning the current A-scan
+        excitation rate in Hz. When given, the A-scan timer re-reads it every
+        iteration instead of using a fixed self.sonification_rate — this is
+        how Cue 6 drives SonoBox's excitation cadence from live distance-to-
+        ILM/RPE instead of a constant rate. The ILM/RPE timer is unaffected.
+        """
         self._stop_event.clear()
         self._ilm_rpe_stop_event.clear()
 
-        def _worker(callback, rate_hz, stop_event):
+        def _worker(callback, rate_hz, stop_event, rate_provider=None):
             period = 1.0 / rate_hz
-            print(f'🎵 Timer started at {rate_hz}Hz ({period * 1000:.1f}ms period)')
+            if rate_provider is None:
+                print(f'🎵 Timer started at {rate_hz}Hz ({period * 1000:.1f}ms period)')
+            else:
+                print(f'🎵 Timer started at variable (distance-driven) rate, starting at {rate_hz}Hz')
             while not stop_event.is_set():
                 callback()
+                if rate_provider is not None:
+                    period = 1.0 / max(rate_provider(), 0.1)
                 time.sleep(period)
 
         self._timer_thread = threading.Thread(
-            target=_worker, args=(self.a_scan_callback, self.sonification_rate, self._stop_event), daemon=True,
+            target=_worker,
+            args=(self.a_scan_callback, self.sonification_rate, self._stop_event, ascan_rate_provider),
+            daemon=True,
         )
         self._ilm_rpe_thread = threading.Thread(
-            target=_worker, args=(self.ilm_rpe_callback, self.ilm_rpe_rate, self._ilm_rpe_stop_event), daemon=True,
+            target=_worker, args=(self.ilm_rpe_callback, self.ilm_rpe_rate, self._ilm_rpe_stop_event, None), daemon=True,
         )
         self._timer_thread.start()
         self._ilm_rpe_thread.start()
@@ -74,16 +141,18 @@ def parameterize_and_sonify_oct(
         refine_with_sam=[],
         ranges="INCREMENTAL",
         dynamic_segs=True,
-        simulator_path="./scripts/simulator_script.sh",
+        simulator_path=Path(__file__).parent / "scripts" / "simulator_script.sh",
         save_video=True,
         use_confidence_weights=True,
         include_retina_in_ilm_rpe_drivers=True,
         thickness_statistic="median",
         target_resolution=(512, 512),  # (width, height) - normalize to injection resolution
-        sonification_rate=60.0,  # Hz - A-scan sonification frequency
+        sonification_rate=60.0,  # Hz - A-scan sonification frequency (Cue 3's fixed excitation rate; also the ceiling for Cue 4/5/6's proximity-driven rate)
         ilm_rpe_rate=10.0,  # Hz - ILM/RPE boundary sonification frequency
         use_huber_regressor=True,  # Use Huber regressor instead of polyfit for robust fitting
         max_needle_position_jump=100.0,  # Maximum allowed needle position jump in pixels to prevent artifacts
+        cue_type=None,  # None | comma-separated cue names (cue1,cue2,cue4,cue5,cue6) | "all" (all five)
+        _cue6_pass=False,  # internal: True when this call IS the Cue 6 distance-driven sub-pass
     ):
     print(f"Visualizing folder: {folder}")
     deforming = False
@@ -93,6 +162,7 @@ def parameterize_and_sonify_oct(
         add_margin_to_roi = 120
 
     assert static_mapping_type in ["intensity", "dRPE", "dClass"], "static_mapping_type must be 'intensity', 'dRPE' or 'dClass'"
+    requested_cues = parse_cue_types(cue_type)
     session = VariableRateIOCTSonifier(
         sonification_rate=sonification_rate,
         ilm_rpe_rate=ilm_rpe_rate,
@@ -113,21 +183,10 @@ def parameterize_and_sonify_oct(
     )
     print(f"🎵 Sonification rate set to {sonification_rate}Hz, ILM/RPE rate set to {ilm_rpe_rate}Hz")
 
-    # Load force data
-    force_data = load_force_data(folder)
-
-    # Get label.json
-    label_file = os.path.join(folder, "label.json")
-    labels = {}
-
-    # Return if folder name contains _seg already
-    if "_seg" in os.path.basename(folder):
-        return
-
     initial_data = session.prepare_offline_initial_data(
         folder,
         add_margin_to_roi,
-        fallback_loader=lambda frame_path, frame: preprocess_and_segment_bscan(frame_path),
+        fallback_loader=lambda frame_path, _: preprocess_and_segment_bscan(frame_path),
     )
     if initial_data is None:
         print(f"No frames found in folder {folder}. Skipping...")
@@ -268,10 +327,11 @@ def parameterize_and_sonify_oct(
     scales = session.scales
 
     """Start simulator with given path using routine"""
+    os.makedirs("inference", exist_ok=True)  # SonoBox saves recording to ./inference/recording.wav
     # Start subprocess in new process group to capture all child processes (Java/Processing)
     simulator_process = session.start_simulator(
-        suppress_output=True,
         new_process_group=True,
+        log_path="sonobox.log",
     )
     """ Visualization before Sonification Loop """
     
@@ -297,6 +357,17 @@ def parameterize_and_sonify_oct(
     # Initialize timing for class changes
     sonification_start_time = time.time()
     class_changes_log = []
+
+    # Continuous ILM/RPE proximity trace, used by Cue 4/5 (offline synthesis)
+    # and, during a Cue 6 sub-pass, to drive SonoBox's excitation rate live.
+    distance_trace = []
+    live_boundary_state = {"dist_to_ilm": float("inf"), "dist_to_rpe": float("inf"), "region": "vitreous"}
+
+    def _cue6_ascan_rate_provider():
+        return map_rpe_relative_pulse_rate(
+            live_boundary_state["region"], live_boundary_state["dist_to_ilm"], live_boundary_state["dist_to_rpe"],
+            max_freq=sonification_rate,
+        )
 
     # Initialize parameter tracking for dynamic intensity mapping
     parameter_evolution = {
@@ -349,7 +420,9 @@ def parameterize_and_sonify_oct(
     audio_started = False  # Flag to track audio recording state
 
     # Start sonification timer before main loop
-    session.start_sonification_timer()
+    session.start_sonification_timer(
+        ascan_rate_provider=_cue6_ascan_rate_provider if _cue6_pass else None,
+    )
     print("🎵 Sonification timer started - audio synthesis separated from video processing")
     
     while index < len(frame_files):
@@ -398,8 +471,29 @@ def parameterize_and_sonify_oct(
                     index, prev_class, result.current_class, result.needle_tip_pos, sonification_start_time,
                 )
             )
+            if len(requested_cues) == 1 and result.current_class != 0:
+                if requested_cues[0] == "cue1":
+                    play_cue1(result.current_class)
+                elif requested_cues[0] == "cue2":
+                    play_cue2(result.current_class)
 
         prev_class = result.current_class
+
+        # === CONTINUOUS ILM/RPE PROXIMITY TRACE (Cue 4/5/6) ===
+        dist_to_ilm, dist_to_rpe = signed_distances_to_boundaries(
+            result.needle_tip_pos, session.prev_ILM_line, session.prev_RPE_line,
+        )
+        region = classify_region(dist_to_ilm, dist_to_rpe)
+        live_boundary_state["dist_to_ilm"] = dist_to_ilm
+        live_boundary_state["dist_to_rpe"] = dist_to_rpe
+        live_boundary_state["region"] = region
+        distance_trace.append({
+            "time": time.time() - sonification_start_time,
+            "dist_to_ilm": dist_to_ilm,
+            "dist_to_rpe": dist_to_rpe,
+            "region": region,
+            "current_class": result.current_class,
+        })
 
         # Confidence-based jitter (caller-specific)
         if use_confidence_weights:
@@ -578,13 +672,35 @@ def parameterize_and_sonify_oct(
     except Exception as e:
         print(f"⚠️  Warning during thread cleanup: {e}")
 
-    # Wait for recording to be saved and terminate simulator
-    sleep(2)
-    
-    # Java/Processing-specific termination logic
+    # Poll until SonoBox recording file has a stable size (WAV finalized) before killing.
+    # Minim's WavWriter streams samples then seeks back to rewrite the RIFF header once
+    # recording stops; killing the process mid-rewrite corrupts that header. Require
+    # several consecutive stable readings plus a grace period, not just one match, so we
+    # don't kill during that rewrite window (this runs twice per Cue 6 invocation, so it's
+    # worth being conservative here).
+    _recording_src = os.path.join("inference", "recording.wav")
+    _prev_size = -1
+    _stable_count = 0
+    for _ in range(30):  # up to 15 s
+        sleep(0.5)
+        if os.path.exists(_recording_src):
+            _sz = os.path.getsize(_recording_src)
+            if _sz > 0 and _sz == _prev_size:
+                _stable_count += 1
+                if _stable_count >= 3:
+                    print(f"🎙️  Recording finalized ({_sz} bytes)")
+                    break
+            else:
+                _stable_count = 0
+            _prev_size = _sz
+    sleep(1.5)  # extra grace period for WAV header finalization before terminating
     kill_process_processing(simulator_process)
-    
-    # Move recording and generate spectrogram using the same run folder
+
+    sonobox_log_src = "sonobox.log"
+    if os.path.exists(sonobox_log_src):
+        shutil.move(sonobox_log_src, os.path.join(run_folder_path, "sonobox.log"))
+    if os.path.exists(_recording_src):
+        _repair_wav_header(_recording_src)
     try:
         move_recording_and_generate_spectrogram(
             run_folder_path=run_folder_path,
@@ -594,8 +710,121 @@ def parameterize_and_sonify_oct(
     except Exception as e:
         print(f"Error during recording move/spectrogram generation: {e}")
 
-    
-    # Run ACE
+    if _cue6_pass:
+        # This call IS the Cue 6 sub-pass (variable-rate SonoBox excitation).
+        # The outer call pulls recording.wav out of run_folder_path itself;
+        # no cue synthesis or further recursion happens from here.
+        return run_folder_path
+
+    if requested_cues:
+        sonobox_wav = os.path.join(run_folder_path, "recording.wav")
+        if save_video and len(video_frames_buffer) > 1:
+            total_time = video_frames_buffer[-1][1] - video_frames_buffer[0][1]
+        else:
+            total_time = time.time() - sonification_start_time
+
+        audio_tracks = {}
+        if "cue3" in requested_cues:
+            # Cue 3 IS the base SonoBox recording (fixed-rate excitation) — nothing to synthesize.
+            audio_tracks["cue3"] = sonobox_wav
+
+        for ct in [c for c in requested_cues if c not in ("cue3", "cue6")]:
+            try:
+                output_path = os.path.join(run_folder_path, f"{ct}_audio.wav")
+                if ct in ("cue1", "cue2"):
+                    synthesize_sonobox_matched_cues(
+                        class_changes_log=class_changes_log,
+                        sonobox_wav_path=sonobox_wav,
+                        total_duration=total_time,
+                        cue_type=ct,
+                        output_path=output_path,
+                    )
+                else:  # cue4, cue5
+                    synthesize_proximity_cue(
+                        distance_trace=distance_trace,
+                        total_duration=total_time,
+                        cue_type=ct,
+                        output_path=output_path,
+                        sonobox_wav_path=sonobox_wav,
+                        class_changes_log=class_changes_log,
+                        max_pulse_hz=sonification_rate,
+                    )
+                audio_tracks[ct] = output_path
+            except Exception as e:
+                print(f"Error during {ct} audio synthesis: {e}")
+
+        if "cue6" in requested_cues:
+            # Cue 6 needs its own live SonoBox session (excitation rate driven
+            # by distance instead of a fixed clock) — a second, independent
+            # pass through the same frames. Its silent video is identical to
+            # this pass's (tracking/segmentation don't depend on SonoBox's
+            # excitation), so we only need its recording, not its video.
+            #
+            # Belt-and-suspenders: kill_process_processing() above sends
+            # SIGTERM/SIGKILL but can return before the OS has fully torn the
+            # process down. Both passes write to the same staging path
+            # (inference/recording.wav); if pass 1's process is still alive
+            # when pass 2 starts a fresh one there, their writes interleave
+            # and corrupt the WAV header. Actively wait for the process group
+            # to be gone before starting the second SonoBox instance.
+            try:
+                _pass1_pgid = os.getpgid(simulator_process.pid)
+                for _ in range(25):  # up to 5s
+                    try:
+                        os.killpg(_pass1_pgid, 0)
+                    except (OSError, ProcessLookupError):
+                        break
+                    sleep(0.2)
+                else:
+                    print("⚠️  Pass 1's SonoBox process group did not fully exit within 5s")
+            except (OSError, ProcessLookupError):
+                pass  # already gone
+
+            print("🔁 Running Cue 6 sub-pass (distance-driven SonoBox excitation rate)...")
+            try:
+                cue6_run_folder = parameterize_and_sonify_oct(
+                    folder,
+                    num_nodes_x=num_nodes_x, num_nodes_y=num_nodes_y,
+                    extend_roi_to_needle_tip=extend_roi_to_needle_tip, add_margin_to_roi=add_margin_to_roi,
+                    sep_f_components=sep_f_components, remap_with_segmentation=remap_with_segmentation,
+                    use_handle_forces=use_handle_forces, static_mapping_type=static_mapping_type,
+                    dynamic_detuning=dynamic_detuning, use_deflection_scaling=use_deflection_scaling,
+                    deflection_debug=deflection_debug, use_dynamic_intensity_mapping=use_dynamic_intensity_mapping,
+                    separate_ilm=separate_ilm, refine_with_sam=refine_with_sam, ranges=ranges,
+                    # save_video must stay True here: audio recording is only started via the
+                    # save_video-gated buffer_video_frame() callback in the main loop below, so
+                    # disabling video would silently disable recording too. Its (identical, since
+                    # tracking doesn't depend on SonoBox excitation) video is discarded afterwards.
+                    dynamic_segs=dynamic_segs, simulator_path=simulator_path, save_video=True,
+                    use_confidence_weights=use_confidence_weights,
+                    include_retina_in_ilm_rpe_drivers=include_retina_in_ilm_rpe_drivers,
+                    thickness_statistic=thickness_statistic, target_resolution=target_resolution,
+                    sonification_rate=sonification_rate, ilm_rpe_rate=ilm_rpe_rate,
+                    use_huber_regressor=use_huber_regressor, max_needle_position_jump=max_needle_position_jump,
+                    cue_type=None, _cue6_pass=True,
+                )
+                cue6_recording = os.path.join(cue6_run_folder, "recording.wav")
+                if os.path.exists(cue6_recording):
+                    cue6_audio_path = os.path.join(run_folder_path, "cue6_audio.wav")
+                    shutil.copy2(cue6_recording, cue6_audio_path)
+                    audio_tracks["cue6"] = cue6_audio_path
+                    print(f"🎵 Cue 6 audio (distance-driven SonoBox) → {cue6_audio_path}")
+                else:
+                    print(f"⚠️  Cue 6 sub-pass produced no recording at {cue6_recording}")
+                shutil.rmtree(cue6_run_folder, ignore_errors=True)
+            except Exception as e:
+                print(f"Error producing Cue 6: {e}")
+
+        if save_video:
+            silent_video = os.path.join(run_folder_path, "simulation_video.mp4")
+            for label, audio_path in audio_tracks.items():
+                if os.path.exists(silent_video) and os.path.exists(audio_path):
+                    out = os.path.join(run_folder_path, f"video_{label}.mp4")
+                    try:
+                        _mux_video_audio(silent_video, audio_path, out)
+                        print(f"🎬 Saved {label} video → {out}")
+                    except Exception as e:
+                        print(f"⚠️ Could not mux {label} video: {e}")
 
     return run_folder_path  # Return the path for potential further use
 
@@ -610,20 +839,30 @@ if __name__ == "__main__":
     parser.add_argument("--ranges", default="SETUP_SPLINES", help="Parameter ranges configuration")
     parser.add_argument("--dynamic_segs", action="store_true", default=True,
                        help="Use segmentation-based needle tracking instead of template matching")
-    parser.add_argument("--simulator_path", default="./scripts/simulator_script.sh")
+    parser.add_argument("--simulator_path", default=str(Path(__file__).parent / "scripts" / "simulator_script.sh"))
     parser.add_argument("--save_video", action="store_true", default=True,
                        help="Save the visualization as an MP4 video file")
     parser.add_argument("--sonification_rate", type=float, default=25.0,
-                       help="A-scan sonification frequency in Hz (default: 25.0)")
+                       help="A-scan sonification frequency in Hz — Cue 3's fixed excitation rate, and the "
+                            "ceiling for Cue 4/5/6's proximity-driven rate (default: 25.0)")
     parser.add_argument("--ilm_rpe_rate", type=float, default=12.0,
                        help="ILM/RPE boundary sonification frequency in Hz (default: 10.0)")
     parser.add_argument("--max_needle_jump", type=float, default=100.0,
                        help="Maximum allowed needle position jump in pixels to prevent artifacts from noise (default: 100.0)")
+    parser.add_argument("--cue_type", default=None,
+                       help="Comma-separated cue types to generate: cue1, cue2, cue3, cue4, cue5, "
+                            "cue6, or 'all' for all six. cue1/cue2: one-shot transition earcons. "
+                            "cue3: the base SonoBox recording (fixed-rate excitation, see "
+                            "--sonification_rate). cue4/cue5: continuous proximity beep "
+                            "(rate 4-50Hz + loudness driven by distance to ILM/RPE; cue5 also "
+                            "varies carrier pitch by tissue class, same method as cue2). "
+                            "cue6: SonoBox's own excitation rate driven by that same distance, "
+                            "4-50Hz (a second live pass).")
     args = parser.parse_args()
     
     if args.folder_mode == "single":
         parameterize_and_sonify_oct(
-            args.root_folder, 
+            args.root_folder,
             refine_with_sam=args.refine_with_sam or [],
             use_dynamic_intensity_mapping=args.use_dynamic_intensity_mapping,
             ranges=args.ranges,
@@ -632,7 +871,8 @@ if __name__ == "__main__":
             save_video=args.save_video,
             sonification_rate=args.sonification_rate,
             ilm_rpe_rate=args.ilm_rpe_rate,
-            max_needle_position_jump=args.max_needle_jump
+            max_needle_position_jump=args.max_needle_jump,
+            cue_type=args.cue_type,
         )
     else:
         for folder_name in os.listdir(args.root_folder):
@@ -643,7 +883,7 @@ if __name__ == "__main__":
                 continue
             if os.path.isdir(folder_path):
                 parameterize_and_sonify_oct(
-                    folder_path, 
+                    folder_path,
                     refine_with_sam=args.refine_with_sam or [],
                     use_dynamic_intensity_mapping=args.use_dynamic_intensity_mapping,
                     ranges=args.ranges,
@@ -652,6 +892,7 @@ if __name__ == "__main__":
                     save_video=args.save_video,
                     sonification_rate=args.sonification_rate,
                     ilm_rpe_rate=args.ilm_rpe_rate,
-                    max_needle_position_jump=args.max_needle_jump
+                    max_needle_position_jump=args.max_needle_jump,
+                    cue_type=args.cue_type,
                 )
                 sleep(5)

@@ -13,6 +13,7 @@ import cv2
 import numpy as np
 
 from pipeline.deformation import DeformationTracker
+from tracking.needle_tracker import NeedleTracker
 from tracking.extrapolate import (
     ILM_LABEL,
     RPE_LABEL,
@@ -221,7 +222,7 @@ class BaseIOCTSonification:
         self.spline_thread = None
 
         # Shared per-frame processing state
-        self.tracker = None
+        self.tracker: NeedleTracker | None = None
         self.live_state = LiveSonificationState()
         self.deformation_tracker = DeformationTracker()
 
@@ -905,9 +906,13 @@ class BaseIOCTSonification:
         if self.spline_thread is not None and self.spline_thread.is_alive():
             self.spline_thread.join(timeout=timeout)
 
-    def start_simulator(self, *, suppress_output=False, new_process_group=False):
+    def start_simulator(self, *, suppress_output=False, new_process_group=False, log_path=None):
         kwargs = {}
-        if suppress_output:
+        if log_path:
+            log_file = open(log_path, "w")
+            kwargs["stdout"] = log_file
+            kwargs["stderr"] = log_file
+        elif suppress_output:
             kwargs["stdout"] = subprocess.DEVNULL
             kwargs["stderr"] = subprocess.DEVNULL
         if new_process_group:

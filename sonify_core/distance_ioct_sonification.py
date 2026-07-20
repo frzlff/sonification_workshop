@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import time
+from pathlib import Path
 from time import sleep
 
 import cv2
@@ -19,6 +20,30 @@ from utils.sim_viz import (
     move_recording_and_generate_spectrogram,
 )
 from utils.util import handle_video_controls
+from utils.processing_utils import kill_process_processing
+from psychoacoustics.proximity_cues import (
+    ILM,
+    RETINA,
+    RPE,
+    VITREOUS,
+    classify_region,
+    map_distance_to_pulse_rate,
+)
+from psychoacoustics.proximity_cues import calculate_distance_to_next_layer as _shared_calculate_distance_to_next_layer
+
+DEFAULT_SUPERCOLLIDER_SCRIPT = str(Path(__file__).parent / "scripts" / "supercollider_script.sh")
+
+
+def wait_for_supercollider_ready(log_path, timeout=25.0, poll_interval=0.5):
+    """Poll the SuperCollider boot log until the synth engine signals readiness."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if os.path.exists(log_path):
+            with open(log_path, "r", errors="ignore") as log_file:
+                if "[SC] Ready for sound + recording" in log_file.read():
+                    return True
+        time.sleep(poll_interval)
+    return False
 
 try:
     from osc_communication.distance_son import DistanceBasedSonification, SCRecorder
@@ -43,30 +68,18 @@ def send_debug_message(message):
         print(f"Debug message: {message}")
 
 
+# Distance/pulse-rate math lives in psychoacoustics.proximity_cues, shared with
+# the physics-based pipeline's Cue 4/5/6 (see ioct_sonification.py). Thin
+# wrappers kept here so this module's public names/signatures are unchanged.
+
 def calculate_distance_to_next_layer(needle_tip_pos, ilm_line, rpe_line, anatomical_region):
-    if needle_tip_pos[0] is None or needle_tip_pos[1] is None:
-        return float("inf"), "none"
-
-    tip_x = int(np.clip(needle_tip_pos[0], 0, len(ilm_line) - 1))
-    tip_y = needle_tip_pos[1]
-
-    ilm_y = ilm_line[tip_x] if not np.isnan(ilm_line[tip_x]) else None
-    rpe_y = rpe_line[tip_x] if not np.isnan(rpe_line[tip_x]) else None
-
-    if anatomical_region == "vitreous" and ilm_y is not None:
-        return max(0, ilm_y - tip_y), "ILM"
-    if anatomical_region == "retina" and rpe_y is not None:
-        return max(0, rpe_y - tip_y), "RPE"
-    if anatomical_region in {"ILM", "RPE"}:
-        return 0.0, anatomical_region
-
-    return float("inf"), "none"
+    return _shared_calculate_distance_to_next_layer(needle_tip_pos, ilm_line, rpe_line, anatomical_region)
 
 
 def map_distance_to_pulse_frequency(distance, max_distance=100.0, min_freq=0.5, max_freq=10.0, min_distance=20.0):
-    normalized_distance = (distance - min_distance) / (max_distance - min_distance)
-    frequency = max_freq - (normalized_distance * (max_freq - min_freq))
-    return max(min_freq, frequency)
+    return map_distance_to_pulse_rate(
+        distance, max_distance=max_distance, min_freq=min_freq, max_freq=max_freq, min_distance=min_distance,
+    )
 
 
 def send_pulse_frequency(frequency, base_tone_freq=440.0):
@@ -177,12 +190,10 @@ class DistanceBasedIOCTSonifier(BaseIOCTSonification):
 
     @staticmethod
     def detect_anatomical_region(needle_tip_pos, ilm_line, rpe_line, seg_img_current=None, tolerance=10):
-        current_class = 0
-        anatomical_region = "background"
         boundary_info = {"ilm_y": None, "rpe_y": None}
 
         if needle_tip_pos[0] is None or needle_tip_pos[1] is None:
-            return current_class, anatomical_region, boundary_info
+            return 0, "background", boundary_info
 
         tip_x = int(np.clip(needle_tip_pos[0], 0, len(ilm_line) - 1))
         tip_y = int(needle_tip_pos[1])
@@ -193,14 +204,15 @@ class DistanceBasedIOCTSonifier(BaseIOCTSonification):
         boundary_info["rpe_y"] = rpe_y
 
         if ilm_y is not None and rpe_y is not None:
-            if tip_y < ilm_y - tolerance:
-                return 0, "vitreous", boundary_info
-            if abs(tip_y - ilm_y) <= tolerance:
-                return 2, "ILM", boundary_info
-            if ilm_y + tolerance < tip_y < rpe_y - tolerance:
-                return 4, "retina", boundary_info
-            return 3, "RPE", boundary_info
+            # Delegate to the shared region classifier (psychoacoustics.proximity_cues)
+            # so this matches Cue 4/5/6's region math exactly. Class-id mapping kept
+            # here since it's specific to this script's downstream tone lookup.
+            region = classify_region(ilm_y - tip_y, rpe_y - tip_y, tolerance=tolerance)
+            current_class = {VITREOUS: 0, ILM: 2, RETINA: 4, RPE: 3}[region]
+            return current_class, region, boundary_info
 
+        current_class = 0
+        anatomical_region = "background"
         if seg_img_current is not None and 0 <= tip_x < seg_img_current.shape[1] and 0 <= tip_y < seg_img_current.shape[0]:
             seg_class = int(seg_img_current[tip_y, tip_x])
             if seg_class != 1:
@@ -279,7 +291,7 @@ def parameterize_and_sonify_oct(
     refine_with_sam=None,
     ranges="INCREMENTAL",
     dynamic_segs=True,
-    simulator_path="/Users/luisreyes/Sonify/SonifyOCT/processing_sonobox/macos-aarch64/processing_sonobox.app/Contents/MacOS/Sonobox",
+    simulator_path=DEFAULT_SUPERCOLLIDER_SCRIPT,
     save_video=True,
     target_resolution=(500, 500),
 ):
@@ -296,9 +308,19 @@ def parameterize_and_sonify_oct(
         simulator_path=simulator_path,
         target_resolution=target_resolution,
     )
+
+    """Start SuperCollider (audio engine) with given path using routine"""
+    supercollider_log = "supercollider.log"
+    simulator_process = session.start_simulator(new_process_group=True, log_path=supercollider_log)
+    if wait_for_supercollider_ready(supercollider_log):
+        print("🔊 SuperCollider audio engine ready")
+    else:
+        print("⚠️  SuperCollider did not report ready within timeout; continuing anyway")
+
     prepared = session.prepare_distance_initial_state(folder)
     if prepared is None:
         print(f"No frames or initial segmentation available for {folder}. Skipping...")
+        kill_process_processing(simulator_process)
         return
 
     initial_data, seg_img_0, spline_prior_lines, needle_tip_pos = prepared
@@ -530,6 +552,10 @@ def parameterize_and_sonify_oct(
 
     sleep(2)
 
+    kill_process_processing(simulator_process)
+    if os.path.exists(supercollider_log):
+        shutil.move(supercollider_log, os.path.join(run_folder_path, "supercollider.log"))
+
     recording_path = None
     try:
         recording_path = move_recording_and_generate_spectrogram(
@@ -565,7 +591,8 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--simulator_path",
-        default="/Users/luisreyes/Sonify/SonifyOCT/processing_sonobox/macos-aarch64/processing_sonobox.app/Contents/MacOS/Sonobox",
+        default=DEFAULT_SUPERCOLLIDER_SCRIPT,
+        help="Path to the SuperCollider launch script (default: scripts/supercollider_script.sh)",
     )
     parser.add_argument(
         "--save_video",

@@ -1,6 +1,8 @@
-NetAddr.langPort
+(
+NetAddr.langPort;
 
 s.waitForBoot({
+    fork {
 
     // -----------------------------
     // SynthDefs
@@ -33,6 +35,8 @@ s.waitForBoot({
 
 		Out.ar(out, sig ! 2);
 	}).add;
+
+	s.sync;
 
     // -----------------------------
     // Persistent synth instance
@@ -74,4 +78,6 @@ s.waitForBoot({
 	}, '/rec/stop');
 
     "[SC] Ready for sound + recording".postln;
+    };
 });
+)

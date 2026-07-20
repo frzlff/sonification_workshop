@@ -1,3 +1,5 @@
+import matplotlib
+matplotlib.use("Agg")  # non-interactive backend — no display required
 import librosa
 import numpy as np
 import matplotlib.pyplot as plt

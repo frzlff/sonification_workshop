@@ -1,9 +1,11 @@
+from pathlib import Path
+
 import onnxruntime as ort
 import numpy as np
 import cv2
 import time
 
-ONNX_PATH = "../BScanSeg/BScanSeg/data/segmentation.onnx"
+ONNX_PATH = Path(__file__).parents[2] / "BScanSeg/BScanSeg/data/segmentation.onnx"
 session = ort.InferenceSession(
     ONNX_PATH,
     providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]

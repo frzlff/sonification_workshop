@@ -474,7 +474,7 @@ def move_recording_and_generate_spectrogram(run_folder_path, class_changes_log, 
     from .audio_util import generate_and_save_spectrogram
     
     # Move recording file to run folder
-    original_recording_path = "/Users/luisreyes/Sonify/SonifyOCT/utilities/inference/recording.wav"
+    original_recording_path = os.path.join(os.getcwd(), "inference", "recording.wav")
     run_recording_path = os.path.join(run_folder_path, "recording.wav")
     
     # Check if recording exists and move it

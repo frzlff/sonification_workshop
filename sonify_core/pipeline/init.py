@@ -1,10 +1,11 @@
 import json
+from pathlib import Path
 
 import numpy as np
 import torch
 
-TEMPLATE_PATH = 'sonification_configs/template.json'
-
+TEMPLATE_PATH = Path(__file__).parents[1] / Path('sonification_configs/template.json')
+print(TEMPLATE_PATH)
 # TODO: Very careful with listener placement
 def compute_listeners(classes_per_patch, target_classes=[2,3]):
     H, W = classes_per_patch.shape
