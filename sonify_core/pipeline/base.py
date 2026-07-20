@@ -31,6 +31,7 @@ from segmentation.segment_bscan import extrapolate_retina, thicken_rpe_down
 from pipeline.init import add_ILM_RPE_drivers, sound_model_config_init
 from osc_communication.sonification_main import sonify_ascan, sonify_ILM_RPE
 from pipeline.state import LiveSonificationState
+from psychoacoustics.proximity_cues import map_rpe_relative_pulse_rate
 from utils.util import (
     adjust_roi,
     compute_and_rotate_patch_centers,
@@ -920,7 +921,17 @@ class BaseIOCTSonification:
         return subprocess.Popen([self.simulator_path], **kwargs)
 
     @staticmethod
-    def show_startup_preview(frame, *, wait_ms=0, window_name="Press any key to start sonification"):
+    def show_startup_preview(frame, *, wait_ms=0, window_name="Press any key to start sonification", headless=False):
+        """
+        Grace period before the main loop starts hammering SonoBox with OSC
+        messages, giving its JVM/audio device time to finish booting. When
+        headless, keep the same wait (just via sleep, no GUI window/backend
+        needed) instead of skipping it outright.
+        """
+        if headless:
+            if wait_ms > 0:
+                time.sleep(wait_ms / 1000.0)
+            return
         cv2.imshow(window_name, frame)
         cv2.waitKey(wait_ms)
         cv2.destroyAllWindows()
@@ -1263,3 +1274,67 @@ class BaseIOCTSonification:
         frame_timestamp = current_time - video_start_time
         video_frames_buffer.append((frame.copy(), frame_timestamp))
         return video_start_time, audio_started
+
+
+class VariableRateIOCTSonifier(BaseIOCTSonification):
+    """Offline (folder-based) physics-based sonifier with dual-rate threading."""
+
+    def __init__(self, *, sonification_rate, ilm_rpe_rate, **kwargs):
+        super().__init__(sonification_rate=sonification_rate, ilm_rpe_rate=ilm_rpe_rate, **kwargs)
+        self._stop_event = threading.Event()
+        self._ilm_rpe_stop_event = threading.Event()
+        self._timer_thread = None
+        self._ilm_rpe_thread = None
+
+    def start_sonification_timer(self, *, ascan_rate_provider=None):
+        """
+        ascan_rate_provider: optional callable returning the current A-scan
+        excitation rate in Hz. When given, the A-scan timer re-reads it every
+        iteration instead of using a fixed self.sonification_rate — this is
+        how Cue 6 drives SonoBox's excitation cadence from live distance-to-
+        ILM/RPE instead of a constant rate. The ILM/RPE timer is unaffected.
+        """
+        self._stop_event.clear()
+        self._ilm_rpe_stop_event.clear()
+
+        def _worker(callback, rate_hz, stop_event, rate_provider=None):
+            period = 1.0 / rate_hz
+            if rate_provider is None:
+                print(f'🎵 Timer started at {rate_hz}Hz ({period * 1000:.1f}ms period)')
+            else:
+                print(f'🎵 Timer started at variable (distance-driven) rate, starting at {rate_hz}Hz')
+            while not stop_event.is_set():
+                callback()
+                if rate_provider is not None:
+                    period = 1.0 / max(rate_provider(), 0.1)
+                time.sleep(period)
+
+        self._timer_thread = threading.Thread(
+            target=_worker,
+            args=(self.a_scan_callback, self.sonification_rate, self._stop_event, ascan_rate_provider),
+            daemon=True,
+        )
+        self._ilm_rpe_thread = threading.Thread(
+            target=_worker, args=(self.ilm_rpe_callback, self.ilm_rpe_rate, self._ilm_rpe_stop_event, None), daemon=True,
+        )
+        self._timer_thread.start()
+        self._ilm_rpe_thread.start()
+
+    def stop_sonification_timer(self):
+        self._stop_event.set()
+        self._ilm_rpe_stop_event.set()
+        if self._timer_thread:
+            self._timer_thread.join(timeout=1.0)
+        if self._ilm_rpe_thread:
+            self._ilm_rpe_thread.join(timeout=1.0)
+        print('🎵 Sonification timers stopped')
+
+    def cue6_ascan_rate_provider(self, *, max_freq):
+        """Rate provider for start_sonification_timer's Cue 6 mode: reads the live ILM/RPE proximity."""
+        from psychoacoustics.proximity_cues import map_rpe_relative_pulse_rate
+
+        def _provider():
+            region, dist_to_ilm, dist_to_rpe = self.live_state.read_for_proximity_rate()
+            return map_rpe_relative_pulse_rate(region, dist_to_ilm, dist_to_rpe, max_freq=max_freq)
+
+        return _provider

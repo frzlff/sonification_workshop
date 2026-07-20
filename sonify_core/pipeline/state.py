@@ -30,6 +30,9 @@ class LiveSonificationState:
         self.needle_pos: Tuple[Optional[float], Optional[float]] = (None, None)
         self.roi_bounds: Optional[Tuple[int, int, int, int]] = None
         self.dist_to_anatomy: float = float("inf")
+        self.dist_to_ilm: float = float("inf")
+        self.dist_to_rpe: float = float("inf")
+        self.region: str = "vitreous"
         self.ready: bool = False
 
     # ------------------------------------------------------------------
@@ -67,3 +70,8 @@ class LiveSonificationState:
                 self.dist_to_anatomy,
                 self.ready,
             )
+
+    def read_for_proximity_rate(self) -> Tuple[str, float, float]:
+        """Used by Cue 6's variable-rate A-scan timer to read the live ILM/RPE proximity."""
+        with self._lock:
+            return self.region, self.dist_to_ilm, self.dist_to_rpe

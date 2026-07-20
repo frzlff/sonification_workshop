@@ -6,8 +6,71 @@ import os
 import json
 import time
 import shutil
+import subprocess
 
 from .util import get_force_at_frame
+
+
+def mux_video_audio(video_path: str, audio_path: str, output_path: str) -> None:
+    """Mux a silent video with an audio track using ffmpeg."""
+    subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", video_path,
+            "-i", audio_path,
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-shortest",
+            output_path,
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def write_synced_video(run_folder_path: str, video_frames_buffer: list) -> tuple[str | None, float]:
+    """
+    Write buffered (frame, timestamp) pairs to a dynamic-framerate MP4 and save
+    timing metadata alongside it. Returns (video_path, total_duration); video_path
+    is None if there weren't enough buffered frames to make a video.
+    """
+    if len(video_frames_buffer) <= 1:
+        print("⚠️ No video frames recorded or insufficient frames for video creation")
+        return None, 0.0
+
+    print(f"🎬 Creating synced video with {len(video_frames_buffer)} frames...")
+    total_time = video_frames_buffer[-1][1] - video_frames_buffer[0][1]
+    if total_time > 0:
+        avg_framerate = len(video_frames_buffer) / total_time
+        avg_framerate = max(5.0, min(avg_framerate, 60.0))
+    else:
+        avg_framerate = 30.0
+
+    height, width = video_frames_buffer[0][0].shape[:2]
+    video_filename = os.path.join(run_folder_path, "simulation_video.mp4")
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+    video_writer = cv2.VideoWriter(video_filename, fourcc, avg_framerate, (width, height))
+
+    for frame, _ in video_frames_buffer:
+        video_writer.write(frame)
+    video_writer.release()
+
+    timing_file = os.path.join(run_folder_path, "video_timing.json")
+    timing_data = {
+        "total_frames": len(video_frames_buffer),
+        "total_duration_seconds": total_time,
+        "average_framerate": avg_framerate,
+        "frame_timestamps": [timestamp for _, timestamp in video_frames_buffer],
+        "video_filename": "simulation_video.mp4",
+    }
+    with open(timing_file, "w") as f:
+        json.dump(timing_data, f, indent=2)
+
+    print(f"📹 Synced video saved: {video_filename}")
+    print(f"⏱️  Video duration: {total_time:.2f}s at {avg_framerate:.1f} FPS")
+    print(f"📋 Timing data saved: {timing_file}")
+    return video_filename, total_time
 
 
 class SonificationConfig:

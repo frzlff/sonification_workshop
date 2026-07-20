@@ -1,7 +1,6 @@
 import numpy as np
 from scipy.spatial.distance import cdist
 from scipy.interpolate import interp1d
-from torch import classes
 from osc_communication.transmitter import OSC_Transmitt_Process
 from settings_sonify import *
 from collections import deque

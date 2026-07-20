@@ -9,42 +9,47 @@ Expected classes:
 2: ILM
 3: RPE
 
-## Variants and how to use them
-
-### Physics-based IOCT Sonification
-
-To run the sonification, use the code
+## Running it
 
 ```
     python ioct_sonification.py /path/to/sequence --ranges RANGES_ID
 ```
 
-This script parses the ioct images. In order to produce audio, you have to run the Processing project. In order to run things smoothly when launching the script above, [this project](../processing_sonobox) needs to be compiled and its path needs to be added here [here](./scripts/simulator_script.sh) 
+This script parses the iOCT images. If no segmentation masks exist alongside the
+sequence, a segmentation network is used to obtain masks from the B-scans.
 
-If no segmentation masks exist, it will use a segmentation network to obtain masks from the bscans.
+To produce audio, the [SonoBox Processing project](../processing_sonobox) must be
+compiled and exported (Processing → File → Export Application), and its binary path
+configured in [scripts/simulator_script.sh](./scripts/simulator_script.sh). The
+script starts and stops this process automatically — no manual interaction is
+required, so a batch of scans can be run unattended (`--folder_mode batch`).
+That script also mutes SonoBox's real-time audio output (it always plays back
+live as it synthesizes); the recorded WAV is unaffected, since it's tapped from
+the same computed samples independent of what's actually audible.
 
-### (ROS) Physics-based IOCT Sonification
+Pass `--headless` to additionally skip every GUI window on the Python side
+(only relevant if you're watching a run live and don't want the OpenCV preview
+windows). SonoBox's own window still appears on your display regardless —
+hiding that too requires running it under a virtual framebuffer (e.g. Xvfb),
+which isn't set up in this repo.
 
-To run the sonification, use the code
+## Cues
 
-```
-    python ioct_sonification.py /path/to/sequence --ranges RANGES_ID
-```
+`--cue_type` selects which sonification cue(s) to generate alongside the base
+recording, as a comma-separated list or `all`:
 
-You might have to mock up the ROS publisher to stream images into the 
-sonification system. An example can be found [here](./scripts/ros_pub.sh)
-
-```
-    python ros_ioct_sonification.py
-```
-
-### Distance based sonification
-
-To run the sonification, use the code
-
-```
-    python distance_ioct_sonification.py /path/to/sequence
-```
-
-This sonification uses supercollider as the audio engine, so we need 
-to initialize a supercollider server with the following [file](dist_sonification_main.scd). The pulse and frequency of the sonification are controlled through ocs messages. A supriya version is also available [here](dist_sonification_main.py) which is an api for supercollider in python, if it is preferred.
+- `cue1` / `cue2`: one-shot transition earcons played on tissue-entry events.
+  `cue1` matches SonoBox's timbre at the moment of transition; `cue2` uses a
+  per-class median timbral profile, so the same tissue always sounds the same.
+- `cue3`: the base SonoBox recording itself (fixed-rate excitation, see
+  `--sonification_rate`).
+- `cue4` / `cue5`: a continuous proximity beep, independent of SonoBox. Beep
+  rate and loudness are driven by distance to the ILM/RPE boundaries (rate:
+  4Hz right after the ILM, ramping to `--sonification_rate` at the RPE,
+  relative to local retina thickness; loudness: a smooth sigmoid rise
+  approaching the ILM, a plateau between ILM and RPE, then a sharp falloff
+  past the RPE). `cue5` additionally varies its carrier pitch by tissue class,
+  using the same per-class method as `cue2`.
+- `cue6`: SonoBox's own excitation rate driven by that same ILM/RPE distance
+  measure, instead of a fixed rate — a second, independent live pass through
+  the sequence.
