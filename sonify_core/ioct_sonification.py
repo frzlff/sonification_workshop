@@ -44,8 +44,10 @@ from utils.sim_viz import (
 from utils.processing_utils import finalize_simulator_and_recording, wait_for_process_group_exit
 from psychoacoustics.cue_pipeline import synthesize_all_sonification_modes
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SIMULATOR_PATH = str(Path(__file__).parent / "scripts" / "simulator_script.sh")
 RECORDING_STAGING_PATH = os.path.join("inference", "recording.wav")
+RUNS_BASE_PATH = str(REPO_ROOT / "runs")
 JITTER_MAX_HZ = 4.0
 
 
@@ -277,6 +279,7 @@ def run_sonification(
         sound_model_config=model_setup.sound_model_config,
         config=config,
         sample_name=folder.split(os.sep)[-1],
+        runs_base_path=RUNS_BASE_PATH,
     )
 
     video_path, video_duration = (None, 0.0)

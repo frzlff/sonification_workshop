@@ -420,20 +420,26 @@ def create_run_folder_and_save_data(
     stiffnesses=None, damping=None, seg_img_0=None, patch_centers_class=None, 
     parameter_evolution=None,
     sample_name=None,
-    model_type="physics_based"
+    model_type="physics_based",
+    runs_base_path=None,
 ):
     """
     Create a unique run folder and save all run data using a configuration object.
     Maintains backward compatibility with old parameter approach.
-    
+
     Args:
         folder (str): Path to the data folder
         sonification_start_time (float): Start time of sonification
         class_changes_log (list): List of class change events
         sound_model_config (dict, optional): Sound model configuration
         config (SonificationConfig): Configuration object with all parameters
+        runs_base_path (str, optional): Directory under which the run folder is
+            created. Defaults to a "runs" sibling of `folder` (its historical,
+            cwd-dependent behavior) if not given — pass an absolute path (e.g.
+            the repo root's runs/) so output lands in the same place
+            regardless of the caller's working directory.
         ... (backward compatibility parameters)
-        
+
     Returns:
         str: Path to the created run folder
     """
@@ -465,7 +471,8 @@ def create_run_folder_and_save_data(
     else:
         run_folder_name = f"{model_type}_{folder_basename}_{date_str}"
     
-    runs_base_path = os.path.join(os.path.dirname(folder), "runs")
+    if runs_base_path is None:
+        runs_base_path = os.path.join(os.path.dirname(folder), "runs")
     os.makedirs(runs_base_path, exist_ok=True)
     run_folder_path = os.path.join(runs_base_path, run_folder_name)
     os.makedirs(run_folder_path, exist_ok=True)

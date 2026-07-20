@@ -110,7 +110,8 @@ below for the one shared rate parameter across them):
   tissue class, using the same per-class method as transition_earcon.
 
 Each mode gets its own `{mode}_audio.wav` and (if `--save_video`) `video_{mode}.mp4`
-in the run folder.
+in the run folder, which always lands under the repo's top-level `runs/`
+directory, regardless of which directory you invoke the script from.
 
 ## Tests
 
