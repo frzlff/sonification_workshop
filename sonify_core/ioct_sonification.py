@@ -4,15 +4,15 @@ Physics-based iOCT sonification entry point.
 Drives SonoBox (the Processing physical-model sound engine) frame-by-frame
 through an OCT B-scan sequence, and renders every sonification mode in
 psychoacoustics.transition_cues.ALL_SONIFICATION_MODES from that run — see
-sonify_core/README.md for what each mode does. Runs headlessly by default use
+the top-level README.md for what each mode does. Runs headlessly by default use
 (``--headless``) with no manual interaction, so this doubles as an unattended
 ground-truth generator: point it at a folder of sequences (``--folder_mode
 batch``) to produce (audio, video, class-transition log, sound-model config)
 tuples for every one of them.
 
 This script is intentionally just orchestration — session setup, the frame
-loop, and mode synthesis all live in pipeline/, utils/, and psychoacoustics/;
-see those modules for the actual mechanics:
+loop, and mode synthesis all live in src/pipeline/, src/utils/, and
+src/psychoacoustics/; see those modules for the actual mechanics:
 
     pipeline.base      — BaseIOCTSonification / VariableRateIOCTSonifier:
                           tracking, segmentation, sound-model setup, the
@@ -25,9 +25,13 @@ see those modules for the actual mechanics:
 import argparse
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 from time import sleep
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from pipeline.base import VariableRateIOCTSonifier
 from pipeline.loop import run_frame_loop
@@ -44,10 +48,15 @@ from utils.sim_viz import (
 from utils.processing_utils import finalize_simulator_and_recording, wait_for_process_group_exit
 from psychoacoustics.cue_pipeline import synthesize_all_sonification_modes
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SIMULATOR_PATH = str(Path(__file__).parent / "scripts" / "simulator_script.sh")
-RECORDING_STAGING_PATH = os.path.join("inference", "recording.wav")
 RUNS_BASE_PATH = str(REPO_ROOT / "runs")
+# SonoBox needs somewhere to write its live recording/log before the run
+# folder's final name is known (it's derived from timing info collected
+# during the run) — staged here, inside runs/, then moved into the run
+# folder once it exists. Absolute paths, so they don't depend on cwd.
+STAGING_DIR = os.path.join(RUNS_BASE_PATH, "_staging")
+RECORDING_STAGING_PATH = os.path.join(STAGING_DIR, "recording.wav")
+SONOBOX_LOG_STAGING_PATH = os.path.join(STAGING_DIR, "sonobox.log")
 JITTER_MAX_HZ = 4.0
 
 
@@ -202,8 +211,8 @@ def run_sonification(
     session.start_spline_worker(debug=False)
     print("🚀 Started background spline fitting thread")
 
-    os.makedirs("inference", exist_ok=True)  # SonoBox saves its recording to ./inference/recording.wav
-    simulator_process = session.start_simulator(new_process_group=True, log_path="sonobox.log")
+    os.makedirs(STAGING_DIR, exist_ok=True)  # SonoBox writes its live recording here, see STAGING_DIR above
+    simulator_process = session.start_simulator(new_process_group=True, log_path=SONOBOX_LOG_STAGING_PATH)
     print("Starting Sonification." if headless else "Starting Sonification. Close the visualization window to end.")
     session.show_startup_preview(model_setup.frame_roi, wait_ms=5000, headless=headless)
 
@@ -238,6 +247,7 @@ def run_sonification(
         use_confidence_weights=use_confidence_weights,
         jitter_max_hz=JITTER_MAX_HZ,
         headless=headless,
+        recording_path=RECORDING_STAGING_PATH,
     )
 
     session.stop_sonification_timer()
@@ -294,12 +304,14 @@ def run_sonification(
 
     finalize_simulator_and_recording(
         simulator_process, staging_recording_path=RECORDING_STAGING_PATH, run_folder_path=run_folder_path,
+        staging_log_path=SONOBOX_LOG_STAGING_PATH,
     )
     try:
         move_recording_and_generate_spectrogram(
             run_folder_path=run_folder_path,
             class_changes_log=outcome.class_changes_log,
             sonification_start_time=sonification_start_time,
+            recording_staging_path=RECORDING_STAGING_PATH,
         )
     except Exception as e:
         print(f"Error during recording move/spectrogram generation: {e}")

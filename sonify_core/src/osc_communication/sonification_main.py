@@ -303,9 +303,9 @@ def set_sonification_params(
 def send_debug_message(message):
     transmitter.oscTransmittProc_Debug_message(message)
 
-def start_recording():
+def start_recording(recording_path):
     print("Starting recording...")
-    transmitter.oscTransmittProc_RecordStart()
+    transmitter.oscTransmittProc_RecordStart(recording_path)
 
 def stop_recording():
     print("Stopping recording...")

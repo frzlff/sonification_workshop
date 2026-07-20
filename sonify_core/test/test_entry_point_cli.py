@@ -2,21 +2,38 @@
 Light integration tests for the ioct_sonification.py entry point itself —
 argument parsing, batch dispatch, and the "no frames found" early-exit path.
 Anything that needs a live SonoBox process or real OCT data is out of scope
-here (see sonify_core/README.md for how to exercise those manually).
+here (see the top-level README.md for how to exercise those manually).
 """
+import os
 import subprocess
 import sys
 
 import pytest
 
 import ioct_sonification as entry
+from segmentation.inference import ONNX_PATH
 
 
 class TestDefaults:
     def test_default_simulator_script_exists_and_is_executable(self):
-        import os
         assert os.path.exists(entry.DEFAULT_SIMULATOR_PATH)
         assert os.access(entry.DEFAULT_SIMULATOR_PATH, os.X_OK)
+
+    def test_onnx_weight_exists_under_repo_root_weights_dir(self):
+        # Regression check for the BScanSeg -> weights/BScanSeg/ move: this
+        # used to be repo_root/BScanSeg/BScanSeg/data/segmentation.onnx.
+        assert str(ONNX_PATH) == str(entry.REPO_ROOT / "weights" / "BScanSeg" / "segmentation.onnx")
+        assert ONNX_PATH.exists()
+
+    def test_staging_paths_are_absolute_and_anchored_under_runs(self):
+        # Regression check for the "inference/" folder removal: staging paths
+        # used to be bare relative strings (cwd-dependent, same bug class as
+        # the runs_base_path fix in utils.sim_viz) — now anchored under
+        # RUNS_BASE_PATH regardless of invocation cwd.
+        assert os.path.isabs(entry.RECORDING_STAGING_PATH)
+        assert os.path.isabs(entry.SONOBOX_LOG_STAGING_PATH)
+        assert entry.RECORDING_STAGING_PATH.startswith(entry.RUNS_BASE_PATH)
+        assert entry.SONOBOX_LOG_STAGING_PATH.startswith(entry.RUNS_BASE_PATH)
 
 
 class TestHelpText:

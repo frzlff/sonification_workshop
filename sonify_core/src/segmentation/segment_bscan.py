@@ -7,7 +7,7 @@ import os
 import cv2
 
 
-ONNX_PATH = Path(__file__).parents[2] / "BScanSeg/BScanSeg/data/segmentation.onnx"
+ONNX_PATH = Path(__file__).parents[3] / "weights/BScanSeg/segmentation.onnx"
 IMG_PATH = ""
 
 session = ort.InferenceSession(ONNX_PATH)

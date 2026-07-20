@@ -72,9 +72,9 @@ class OSC_Transmitt_Process:
         oscName_d = '/debug'
         self.client.send_message(oscName_d, [str(message)])
 
-    def oscTransmittProc_RecordStart(self):
+    def oscTransmittProc_RecordStart(self, recording_path):
         oscName_t = '/record/start'
-        self.client.send_message(oscName_t, ["./inference/recording.wav"])
+        self.client.send_message(oscName_t, [recording_path])
         # print('record start sent!')
 
     def oscTransmittProc_RecordEnd(self):

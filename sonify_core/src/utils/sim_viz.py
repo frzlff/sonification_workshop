@@ -529,23 +529,25 @@ def create_run_folder_and_save_data(
     return run_folder_path
 
 
-def move_recording_and_generate_spectrogram(run_folder_path, class_changes_log, sonification_start_time):
+def move_recording_and_generate_spectrogram(run_folder_path, class_changes_log, sonification_start_time, recording_staging_path):
     """
     Move the recording file to the run folder and generate spectrogram.
-    
+
     Args:
         run_folder_path (str): Path to the run folder
         class_changes_log (list): List of class change events
         sonification_start_time (float): Start time of sonification
-        
+        recording_staging_path (str): Absolute path SonoBox wrote its live
+            recording to (see ioct_sonification.RECORDING_STAGING_PATH)
+
     Returns:
         str: Path to the moved recording file
     """
     # Import here to avoid circular imports
     from .audio_util import generate_and_save_spectrogram
-    
+
     # Move recording file to run folder
-    original_recording_path = os.path.join(os.getcwd(), "inference", "recording.wav")
+    original_recording_path = recording_staging_path
     run_recording_path = os.path.join(run_folder_path, "recording.wav")
     
     # Check if recording exists and move it

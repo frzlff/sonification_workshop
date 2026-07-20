@@ -1,4 +1,4 @@
-"""Live B-scan segmentation via the ONNX model in BScanSeg/, used as a fallback when a sequence has no precomputed segmentation masks."""
+"""Live B-scan segmentation via the ONNX model in weights/BScanSeg/, used as a fallback when a sequence has no precomputed segmentation masks."""
 from pathlib import Path
 
 import onnxruntime as ort
@@ -6,7 +6,7 @@ import numpy as np
 import cv2
 import time
 
-ONNX_PATH = Path(__file__).parents[2] / "BScanSeg/BScanSeg/data/segmentation.onnx"
+ONNX_PATH = Path(__file__).parents[3] / "weights/BScanSeg/segmentation.onnx"
 session = ort.InferenceSession(
     ONNX_PATH,
     providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]

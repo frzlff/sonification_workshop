@@ -36,7 +36,7 @@ unsupervised_son/reconstruction_plots
 sonify_core/synthetic_dataset/base_case_data_dynamic
 sonify_core/synthetic_dataset/base_case_data_static
 data
-sonify_core/inference
+/weights
 sonify_core/runs
 sonify_core/runs_old
 processing_sonobox/macos-aarch64

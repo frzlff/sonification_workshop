@@ -65,6 +65,7 @@ def run_frame_loop(
     use_confidence_weights: bool,
     jitter_max_hz: float,
     headless: bool,
+    recording_path: str,
 ) -> FrameLoopOutcome:
     """
     Run every frame in `frame_files` through tracking/segmentation and the
@@ -86,6 +87,8 @@ def run_frame_loop(
         jitter_max_hz: ceiling for that confidence-driven jitter.
         headless: if True, skip all cv2 GUI windows and pace frames with
             time.sleep instead of cv2.waitKey (see HEADLESS_FRAME_PERIOD_S).
+        recording_path: absolute path SonoBox should write its live WAV
+            recording to (sent over OSC on /record/start).
 
     Returns:
         FrameLoopOutcome collecting the class-change log, distance trace, and
@@ -182,10 +185,10 @@ def run_frame_loop(
                 frame,
                 video_start_time,
                 audio_started=audio_started,
-                start_audio_callback=start_recording,
+                start_audio_callback=lambda: start_recording(recording_path),
             )
         elif not audio_started:
-            start_recording()
+            start_recording(recording_path)
             audio_started = True
 
         if headless:
