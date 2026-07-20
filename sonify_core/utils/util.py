@@ -1,4 +1,10 @@
-import os 
+"""
+Grab-bag of image/geometry/ROI helpers used throughout pipeline.base:
+patch-center rotation and classification, ROI computation, needle-tip
+extraction from a segmentation mask, and the interactive playback controls
+(handle_video_controls) used by the non-headless main loop.
+"""
+import os
 import pandas as pd
 import cv2
 import numpy as np
@@ -868,6 +874,7 @@ def rotate_patch_centers(patch_centers, frame_shape, angle):
     return rotated_patch_centers
 
 def get_needle_tip_pos_from_seg(needle_seg, M=None):
+    """Return the (x, y) of the lowest (max-y) pixel in a boolean needle mask, or (None, None) if the mask is empty."""
     needle_tip_pos = (None, None)
     if np.any(needle_seg):
         ys, xs = np.where(needle_seg)

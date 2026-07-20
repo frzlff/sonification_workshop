@@ -1,15 +1,16 @@
 """
 Shared proximity-to-anatomy math.
 
-Used by:
-  - distance_ioct_sonification.py  (live SuperCollider-driven distance sonification)
-  - ioct_sonification.py Cue 4 / Cue 5 / Cue 6 (physics-based pipeline: offline
-    proximity-beep cues, and the distance-driven SonoBox excitation rate)
+Used by ioct_sonification.py's proximity-driven sonification modes:
+  - proximity_beep / proximity_beep_tissue_pitch (offline-synthesized beeps,
+    see psychoacoustics.transition_cues.synthesize_proximity_cue)
+  - sonobox_proximity_rate (SonoBox's own live excitation cadence, see
+    pipeline.base.VariableRateIOCTSonifier.sonobox_proximity_rate_ascan_provider)
 
 Keeping this math in one place means "distance to ILM/RPE" and "beep rate for
 a given distance" mean exactly the same thing everywhere they're used, whether
-the sound is a live SuperCollider tone, an offline-synthesized beep, or the
-SonoBox physical model's excitation cadence.
+the sound is an offline-synthesized beep or the SonoBox physical model's
+excitation cadence.
 
 Anatomical region model (needle tip relative to the ILM/RPE spline lines):
 
@@ -96,9 +97,8 @@ def map_distance_to_pulse_rate(
     min_distance: float = 20.0,
 ) -> float:
     """
-    Closer -> faster beeping. Ported as-is from the original distance-based
-    script (map_distance_to_pulse_frequency) so live SuperCollider playback
-    and the offline Cue 4/5/6 renderers share one rate curve.
+    Closer -> faster beeping. The base rate curve shared by every
+    proximity-driven sonification mode (see module docstring).
     """
     if not np.isfinite(distance):
         return min_freq
@@ -128,7 +128,7 @@ def map_state_to_loudness(
     sigmoid_steepness_px: float = 18.0,
 ) -> float:
     """
-    Loudness envelope shared by Cue 4/5/6:
+    Loudness envelope shared by every proximity-driven mode:
       - vitreous: quiet_gain -> plateau_gain via a logistic (sigmoid) curve in
         dist_to_ilm, centered at sigmoid_center_px from the ILM. Unlike a
         linear ramp over the full min/max distance (too gradual to hear) or
@@ -201,7 +201,8 @@ def map_rpe_relative_pulse_rate(
     max_freq: float = 50.0,
 ) -> float:
     """
-    Cue 6's excitation-rate mapping (SonoBox's own excitation cadence).
+    The "sonobox_proximity_rate" mode's excitation-rate mapping (SonoBox's own
+    excitation cadence), also used by proximity_beep/proximity_beep_tissue_pitch.
 
     While still in the vitreous there's no ILM/RPE reference frame yet, so
     this behaves like map_state_to_pulse_rate — absolute distance to the ILM.

@@ -1,7 +1,16 @@
+"""Low-level OSC message sender to SonoBox (one method per OSC address SonoBox's ocs.pde understands)."""
 from pythonosc.udp_client import SimpleUDPClient
 
 
 class OSC_Transmitt_Process:
+    """
+    Thin wrapper around a python-osc SimpleUDPClient. Each `oscTransmittProc_*`/
+    `ocsTransmittProc_*` method formats one SonoBox OSC message (see
+    processing_sonobox/ocs.pde for the receiving side) — node names are built
+    as `m_{col}_{row}_{layer}` from (row, col, layer) tuples. Prefer the
+    higher-level osc_communication.sonification_main functions (set_sonification_params,
+    sonify_ascan, sonify_ILM_RPE, ...) over calling these directly.
+    """
 
     def __init__(self, ip, port):
         self.ip = ip

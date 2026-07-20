@@ -1,7 +1,13 @@
+"""
+High-level OSC sonification API: the functions ioct_sonification.py and
+pipeline/base.py actually call (set_sonification_params, sonify_ascan,
+sonify_ILM_RPE, start_recording/stop_recording, send_debug_message) — thin,
+semantically-named wrappers over osc_communication.transmitter's raw OSC
+message senders.
+"""
 import numpy as np
 from scipy.spatial.distance import cdist
 from scipy.interpolate import interp1d
-from torch import classes
 from osc_communication.transmitter import OSC_Transmitt_Process
 from settings_sonify import *
 from collections import deque
@@ -71,6 +77,7 @@ def sonify_with_force_and_pos(force, target_node, num_nodes_x=16):
     transmitter.oscTransmittProc_Toggle_with_force_and_driver_idx(force, driver_node, listener_node)
 
 def sonify_ascan(forces, separate_f_components=False, ramp=False):
+    """Send one A-scan's per-node force magnitudes to SonoBox (the A-scan excitation timer's OSC call — see pipeline.base.a_scan_callback)."""
     if separate_f_components:
         for i in range(len(forces[0])):
             transmitter.ocsTransmittProc_MultiToggleSep(list(forces[:, i, :].flatten()), ramp=ramp)
@@ -79,6 +86,7 @@ def sonify_ascan(forces, separate_f_components=False, ramp=False):
             transmitter.ocsTransmittProc_MultiToggle(list(forces[:, i]), ramp=ramp)
 
 def sonify_ILM_RPE(f_ilm, f_rpe):
+    """Send this frame's ILM/RPE boundary force values to SonoBox (the ILM/RPE excitation timer's OSC call — see pipeline.base.ilm_rpe_callback)."""
     transmitter.ocsTransmittProc_ToggleILM_RPE(f_ilm, f_rpe)
 
     
@@ -208,7 +216,13 @@ def set_sonification_params(
         target_classes=[2,3],
         weaken_links=True,
         separate_plates=False):
-
+    """
+    Push this session's full mass/stiffness/damping grid to SonoBox over OSC
+    — called once at session start, after initialize_sound_model_setup.
+    `means`/`std`/`damping` are (num_nodes_y, num_nodes_x) arrays (mass,
+    stiffness, damping respectively); `classes` is the matching per-node
+    tissue-class grid.
+    """
     H, W = means.shape
 
     # ------------ PRECOMPUTE CONSTANTS ------------

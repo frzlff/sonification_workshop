@@ -1,3 +1,4 @@
+"""Per-node mass/stiffness/damping assignment from tissue class (and, for static_mapping_type="intensity"/"dRPE", pixel intensity or RPE-distance)."""
 import numpy as np
 import cv2
 import matplotlib.pyplot as plt
@@ -99,6 +100,14 @@ def map_physical_params(
     frame_0_rotated=None,
     debug=False,
 ):
+    """
+    Assign each mass-spring node's mass/stiffness/damping from `static_mapping_type`:
+      "intensity" — from per-patch pixel mean/std (requires means/std).
+      "dRPE"      — from each node's distance to the nearest RPE-labeled pixel.
+      "dClass"    — (implicit else-branch) directly from RANGE_PARAMS_ALL per tissue class.
+
+    Returns (masses, stiffnesses, damping), one value per node.
+    """
     if static_mapping_type == "intensity":
         if means is None or std is None:
             raise ValueError("For 'intensity' mapping, 'means' and 'std' must be provided.")
@@ -270,6 +279,12 @@ def compute_dynamic_intensity_mapping(
     intensity_history=None,  # NEW: Track intensity changes over time,
     needle_tip_pos=None
 ):
+    """
+    Adjusts each node's mass/stiffness/damping from the *current* frame's
+    local pixel intensity vs. the baseline frame, layered on top of the
+    static per-class values — captures live tissue deformation, not just
+    static tissue identity. Returns (masses, stiffnesses, damping, deformation_delta).
+    """
     if ROI is None:
         if debug:
             print("⚠️ No ROI available for dynamic intensity mapping")
@@ -384,6 +399,7 @@ def compute_dynamic_intensity_mapping(
     return updated_masses, updated_stiffnesses, updated_damping, (deformation - deformation_baseline if deformation_baseline is not None else 0)
 
 def remap_classwise(values, classes, range_params_all, param_index, scale="linear", invert=False):
+    """Rescale `values` per-class: each class's [min, max] in `values` is linearly (or log-, if scale="log") remapped to that class's `range_params_all` range at `param_index` (0=mass, 1=stiffness, 2=damping)."""
     values = np.asarray(values, dtype=float).flatten()
     classes = np.asarray(classes).astype(int)
     remapped_values = np.zeros_like(values, dtype=float)

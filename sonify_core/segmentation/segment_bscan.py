@@ -1,3 +1,4 @@
+"""Segmentation post-processing (retina fill-in, RPE thickening) plus offline batch-segmentation CLI utilities for building a dataset's precomputed masks."""
 import argparse
 from pathlib import Path
 import onnxruntime as ort
@@ -62,6 +63,7 @@ def extrapolate_retina_old(segmentation, cls_to_use=2):
     return segmentation
 
 def extrapolate_retina(segmentation, cls_to_use=4):
+    """Fill the gap between each column's first ILM (2) and first RPE (3) pixel below it with `cls_to_use` (the retina class), leaving ILM/RPE pixels themselves untouched."""
     seg = segmentation.copy()
     H, W = seg.shape
     
@@ -119,7 +121,7 @@ def thicken_rpe(segmentation, percentage=0.02):
     return new_segmentation
 
 def thicken_rpe_down(segmentation, no_pixels=20, cls=3):
-    # make segmentation == 3 thicker by expanding it up and down by a percentage of its own height
+    """Extend each `cls`-labeled pixel `no_pixels` further down its column (thickens the RPE band downward)."""
     height, width = segmentation.shape
     new_segmentation = segmentation.copy()
     for col in range(width):

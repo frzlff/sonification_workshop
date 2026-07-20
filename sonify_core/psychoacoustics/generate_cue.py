@@ -1,11 +1,11 @@
 """
-Cue synthesis for the psychoacoustics experiment.
+Low-level tone/envelope building blocks shared by every sonification mode in
+psychoacoustics.transition_cues:
 
-Cue 1 — amplitude-only transient (pure sine + ASR envelope)
-Cue 2 — amplitude + pitch earcon (mel/ERB-scale frequency sweep)
-Cue 3 — continuous model output (not generated here; that is the live pipeline)
+    generate_event       — amplitude-only transient (pure sine + ASR envelope).
+    generate_pitch_event — amplitude + pitch earcon (mel/ERB-scale frequency sweep).
 
-All cues can be proximity-modified via apply_proximity().
+Any rendered event can additionally be proximity-modified via apply_proximity().
 """
 from __future__ import annotations
 
@@ -55,7 +55,7 @@ def _make_asr_envelope(attack: float, sustain: float, decay: float, sr: int) -> 
 
 
 # ---------------------------------------------------------------------------
-# Cue 1 — amplitude-only event
+# Amplitude-only transient
 # ---------------------------------------------------------------------------
 
 def generate_event(
@@ -67,7 +67,9 @@ def generate_event(
     peak_amp: float = 0.8,
 ) -> tuple[np.ndarray, int]:
     """
-    Synthesize a single amplitude transient (Cue 1).
+    Synthesize a single amplitude transient: a fixed-frequency sine shaped by
+    an attack/sustain/decay envelope. Used for transition_transient and live
+    playback fallbacks.
 
     Returns (samples: float32, sample_rate).
     """
@@ -78,7 +80,7 @@ def generate_event(
 
 
 # ---------------------------------------------------------------------------
-# Cue 2 — amplitude + pitch event
+# Amplitude + pitch earcon
 # ---------------------------------------------------------------------------
 
 def generate_pitch_event(
@@ -92,7 +94,9 @@ def generate_pitch_event(
     pitch_scale: str = "mel",
 ) -> tuple[np.ndarray, int]:
     """
-    Synthesize an amplitude + pitch earcon (Cue 2).
+    Synthesize an amplitude + pitch earcon: a frequency sweep shaped by an
+    attack/sustain/decay envelope, currently unused by name but available for
+    modes wanting a swept (rather than fixed) carrier.
 
     Frequency trajectory is linear on the mel or ERB scale.  Phase is
     accumulated via cumsum so there are no inter-sample discontinuities.

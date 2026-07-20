@@ -1,3 +1,4 @@
+"""Spectrogram rendering for a run's recording, annotated with its class-transition events."""
 import matplotlib
 matplotlib.use("Agg")  # non-interactive backend — no display required
 import librosa

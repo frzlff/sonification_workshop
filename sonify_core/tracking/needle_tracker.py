@@ -1,15 +1,23 @@
+"""Per-frame needle-tip tracking: Lucas-Kanade optical flow (if an initial segmentation is given) or direct per-frame segmentation lookup otherwise."""
 import cv2
 import numpy as np
 import os
 
 def to_cv_points(pts):
+    """(N, 2) array -> OpenCV's (N, 1, 2) float32 point layout."""
     return np.ascontiguousarray(pts.reshape(-1, 1, 2), dtype=np.float32)
 
 def from_cv_points(pts):
+    """OpenCV's (N, 1, 2) point layout -> (N, 2) array."""
     return pts.reshape(-1, 2)
 
 
 def extract_needle_keypoints(segmentation, tip_pos, n_shaft_points=20):
+    """
+    Pick keypoints to track for LK optical flow: the needle tip plus
+    `n_shaft_points` sampled along the shaft's principal axis (via PCA on the
+    needle mask), for NeedleTracker's LK initialization.
+    """
     mask = segmentation == 1
     ys, xs = np.where(mask)
 
@@ -40,6 +48,20 @@ lk_params = dict(
 )
 
 class NeedleTracker:
+    """
+    Tracks the needle-tip position frame to frame.
+
+    Two modes, chosen at construction by whether `init_segmentation` is given:
+      - LK mode (init_segmentation provided): Lucas-Kanade optical flow on
+        keypoints sampled along the needle shaft, with RANSAC-estimated rigid
+        motion for stability. Smooths the tip with `alpha` EMA.
+      - Segmentation mode (init_segmentation=None): re-locate the tip directly
+        from each frame's segmentation mask (call `update(frame,
+        segmentation_map=...)`), no optical flow.
+
+    update() returns (tip_position, confidence) either way.
+    """
+
     def __init__(
         self,
         init_frame=None,
@@ -76,6 +98,7 @@ class NeedleTracker:
             self.prev_gray = None
 
     def update(self, frame, segmentation_map=None):
+        """Advance tracking by one frame. Returns (tip_position, confidence in [0, 1])."""
         if self.use_lk:
             return self._update_with_lk(frame)
         else:

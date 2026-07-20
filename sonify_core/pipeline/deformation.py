@@ -1,3 +1,4 @@
+"""Adaptive-baseline retinal-deformation force tracking (DeformationTracker)."""
 from __future__ import annotations
 
 import numpy as np
@@ -80,6 +81,7 @@ class DeformationTracker:
         return self._f_ilm(deformation_raw, current_class)
 
     def reset(self) -> None:
+        """Clear all accumulated baseline/frame history — start fresh for a new sequence."""
         self._baseline_history.clear()
         self._frame_history.clear()
         self._deformation_ref = 5.0

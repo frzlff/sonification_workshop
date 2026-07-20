@@ -1,22 +1,42 @@
 """
-Class-transition cue playback for Cue 1 and Cue 2.
+Offline/live synthesis for every sonification mode the physics-based pipeline
+produces alongside SonoBox's own recording.
 
-Triggered on tissue-entry events (needle crossing from class 0 into a tissue class).
-Plays asynchronously alongside the SonoBox physics model, or synthesised offline into
-a WAV file time-aligned with the video.
+There are two families here, triggered differently:
 
-Cue 1 — neutral amplitude transient.
-         Carrier frequency and timbre are extracted from the SonoBox recording at the
-         moment of transition.  No class identity: any entry event sounds like
-         "SonoBox right now."
+Transition modes (one-shot, triggered on tissue-entry events — the needle
+crossing from class 0 into a tissue class):
 
-Cue 2 — class-identity earcon.
-         Carrier frequency and timbre are the MEDIAN SonoBox spectral profile for the
-         entered class, computed across all occurrences in the session.  Each class
-         always produces the same timbral cue, letting the listener learn the mapping.
+    transition_transient — neutral amplitude transient. Carrier frequency and
+        timbre are extracted from the SonoBox recording at the moment of
+        transition. No class identity: any entry event sounds like "SonoBox
+        right now."
 
-Both cues are loudness-matched to the SonoBox RMS at the transition moment.
-Both use additive synthesis (top-N spectral partials) to approximate SonoBox timbre.
+    transition_earcon — class-identity earcon. Carrier frequency and timbre
+        are the MEDIAN SonoBox spectral profile for the entered class,
+        computed across all occurrences in the session. Each class always
+        produces the same timbral cue, letting the listener learn the
+        mapping.
+
+    Both are loudness-matched to the SonoBox RMS at the transition moment and
+    use additive synthesis (top-N spectral partials) to approximate SonoBox
+    timbre. See synthesize_transition_cue().
+
+Proximity modes (continuous, driven by a per-frame ILM/RPE distance trace
+rather than discrete events — see synthesize_proximity_cue()):
+
+    proximity_beep — a beep train with one fixed carrier tone. Rate and
+        loudness track distance to the ILM/RPE boundaries; no tissue-identity
+        information.
+
+    proximity_beep_tissue_pitch — the same rate/loudness envelope, but the
+        beep's carrier is the per-class SonoBox median spectral profile
+        (computed the same way as transition_earcon), so pitch carries tissue
+        identity while rate/loudness carry proximity.
+
+ALL_SONIFICATION_MODES lists every mode name this module (plus
+psychoacoustics.cue_pipeline, for the SonoBox-recording-based modes) can
+produce; the entry point renders all of them on every run.
 """
 from __future__ import annotations
 
@@ -35,33 +55,25 @@ from psychoacoustics.proximity_cues import map_state_to_loudness, map_rpe_relati
 # ── Constants ──────────────────────────────────────────────────────────────────
 SR = 44100          # sample rate used throughout
 N_PARTIALS = 5      # spectral partials to extract per window
-CUE2_SETTLE_S = 0.3  # seconds after transition before sampling Cue 2 class reference
+EARCON_SETTLE_S = 0.3  # seconds after transition before sampling the transition_earcon class reference
 
-# Cue names produced by the physics-based pipeline's --cue_type mechanism.
-# cue3 is the base SonoBox recording (fixed-rate excitation, no synthesis needed).
-ALL_CUE_TYPES = ["cue1", "cue2", "cue3", "cue4", "cue5", "cue6"]
+# Every sonification mode name the entry point renders on each run.
+# sonobox_fixed_rate / sonobox_proximity_rate are the raw SonoBox recordings
+# from the two live passes (see psychoacoustics/cue_pipeline.py) — nothing to
+# synthesize for those; the rest are produced by this module.
+TRANSITION_MODES = ["transition_transient", "transition_earcon"]
+PROXIMITY_BEEP_MODES = ["proximity_beep", "proximity_beep_tissue_pitch"]
+SONOBOX_MODES = ["sonobox_fixed_rate", "sonobox_proximity_rate"]
+ALL_SONIFICATION_MODES = TRANSITION_MODES + SONOBOX_MODES + PROXIMITY_BEEP_MODES
 
-
-def parse_cue_types(cue_type) -> list[str]:
-    """
-    Normalise --cue_type into an ordered list of cue names. Accepts None, a
-    single name, a comma-separated combo ("cue1,cue4"), or "all" (meaning
-    every name in ALL_CUE_TYPES).
-    """
-    if not cue_type:
-        return []
-    if cue_type == "all":
-        return list(ALL_CUE_TYPES)
-    return [c.strip() for c in cue_type.split(",") if c.strip()]
-
-# Fallback frequencies for live playback (before SonoBox recording is available)
-_CUE1_LIVE_HZ: float = 440.0
+# Fallback frequencies for live playback (before a SonoBox recording is available)
+_TRANSITION_TRANSIENT_LIVE_HZ: float = 440.0
 _CLASS_LIVE_HZ: dict[int, float] = {2: 330.0, 3: 523.0, 4: 784.0}
 
 _play_lock = threading.Lock()
 
 
-# ── Live playback (simple sine, used during the session) ───────────────────────
+# ── Live playback (simple sine; not used by the headless entry point, kept for interactive use) ──
 
 def _play_async(signal: np.ndarray, sr: int) -> None:
     def _worker():
@@ -70,7 +82,7 @@ def _play_async(signal: np.ndarray, sr: int) -> None:
     threading.Thread(target=_worker, daemon=True).start()
 
 
-def play_cue1(
+def play_transition_transient(
     current_class: int,
     *,
     attack: float = 0.03,
@@ -80,14 +92,14 @@ def play_cue1(
     distance: float = 0.0,
     max_distance: float = 1.0,
 ) -> None:
-    """Live Cue 1: neutral transient at a fixed carrier (timbral matching is offline)."""
+    """Play a neutral transient live, at a fixed carrier (timbral matching only happens offline)."""
     signal, sr = generate_event(
-        freq=_CUE1_LIVE_HZ, attack=attack, sustain=sustain, decay=decay, peak_amp=peak_amp,
+        freq=_TRANSITION_TRANSIENT_LIVE_HZ, attack=attack, sustain=sustain, decay=decay, peak_amp=peak_amp,
     )
     _play_async(apply_proximity(signal, distance, max_distance=max_distance), sr)
 
 
-def play_cue2(
+def play_transition_earcon(
     current_class: int,
     *,
     attack: float = 0.03,
@@ -97,8 +109,8 @@ def play_cue2(
     distance: float = 0.0,
     max_distance: float = 1.0,
 ) -> None:
-    """Live Cue 2: class-specific tone (timbral matching is offline)."""
-    freq = _CLASS_LIVE_HZ.get(current_class, _CUE1_LIVE_HZ)
+    """Play a class-specific tone live, at a fixed per-class carrier (timbral matching only happens offline)."""
+    freq = _CLASS_LIVE_HZ.get(current_class, _TRANSITION_TRANSIENT_LIVE_HZ)
     signal, sr = generate_event(
         freq=freq, attack=attack, sustain=sustain, decay=decay, peak_amp=peak_amp,
     )
@@ -116,6 +128,13 @@ def _extract_spectral_partials(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     """
     Extract the N strongest spectral partials from a SonoBox audio window.
+
+    Args:
+        audio: mono float audio samples to analyse (e.g. a SonoBox recording).
+        sr: sample rate of `audio`, in Hz.
+        start_sec: window start time, in seconds from the start of `audio`.
+        window_sec: window length, in seconds.
+        n_partials: how many spectral peaks to return, strongest first.
 
     Returns:
         freqs    (n_partials,) — partial frequencies in Hz, strongest first
@@ -173,18 +192,27 @@ def _compute_class_reference_partials(
     audio: np.ndarray,
     sb_sr: int,
     analysis_window_s: float = 1.0,
-    settle_s: float = CUE2_SETTLE_S,
+    settle_s: float = EARCON_SETTLE_S,
     n_partials: int = N_PARTIALS,
 ) -> dict[int, tuple[np.ndarray, np.ndarray, float]]:
     """
-    Compute median spectral partials per tissue class from the SonoBox recording.
+    Compute median spectral partials per tissue class from a SonoBox recording.
 
     For each entry event into class X, the window [t + settle_s, t + settle_s + window_s]
     is analysed (settle_s lets the physics model stabilise into the new class).
     Partials are then averaged (median) across all occurrences to produce a stable
-    class identity signature.
+    class identity signature, used by transition_earcon and proximity_beep_tissue_pitch.
 
-    Returns {class_id: (freqs_hz, rel_amps, median_rms)}.
+    Args:
+        tissue_entries: class_changes_log entries with to_class != 0.
+        audio: mono float SonoBox recording samples.
+        sb_sr: sample rate of `audio`.
+        analysis_window_s: length of the window analysed per event.
+        settle_s: delay after the transition before sampling (lets the physics settle).
+        n_partials: spectral peaks to keep per class.
+
+    Returns:
+        {class_id: (freqs_hz, rel_amps, median_rms)}, one entry per class seen in tissue_entries.
     """
     per_class: dict[int, list] = defaultdict(list)
 
@@ -246,29 +274,39 @@ def _synthesize_timbral_cue(
     return (env * signal).astype(np.float32)
 
 
-# ── Offline synthesis — SonoBox-matched cues ──────────────────────────────────
+# ── Offline synthesis — transition modes ───────────────────────────────────────
 
-def synthesize_sonobox_matched_cues(
+def synthesize_transition_cue(
     class_changes_log: list,
     sonobox_wav_path: str,
     total_duration: float,
-    cue_type: str,
+    mode: str,
     output_path: str,
     analysis_window_s: float = 1.0,
     sr: int = SR,
 ) -> None:
     """
-    Synthesize Cue 1 or Cue 2 events with timbre, frequency, and loudness matched
-    to the SonoBox recording.
+    Synthesize transition_transient or transition_earcon events, with timbre,
+    frequency, and loudness matched to a SonoBox recording.
 
-    Cue 1 — neutral transient: partials extracted at the transition moment.
-             Sounds like "SonoBox right now" — no class information in the cue.
-    Cue 2 — class-identity earcon: partials are the MEDIAN SonoBox profile for the
-             entered class (computed across all occurrences).  Sounds the same every
-             time a given class is entered.
+    transition_transient — neutral transient: partials extracted at the
+        transition moment. Sounds like "SonoBox right now" — no class
+        information in the cue.
+    transition_earcon — class-identity earcon: partials are the MEDIAN
+        SonoBox profile for the entered class (computed across all
+        occurrences). Sounds the same every time a given class is entered.
 
-    Loudness: both cues are RMS-normalised to match the SonoBox window at the
-    transition timestamp, so the cue blends with the ongoing SonoBox level.
+    Loudness: both modes are RMS-normalised to match the SonoBox window at the
+    transition timestamp, so the rendered cue blends with the ongoing
+    SonoBox level.
+
+    Args:
+        class_changes_log: session's class-transition events (see
+            BaseIOCTSonification.create_class_change_record).
+        sonobox_wav_path: path to the SonoBox recording to match timbre/loudness to.
+        total_duration: length of the output track, in seconds.
+        mode: "transition_transient" or "transition_earcon".
+        output_path: where to write the rendered WAV.
 
     Falls back to fixed-frequency synthesis if the SonoBox WAV cannot be read.
     """
@@ -282,7 +320,7 @@ def synthesize_sonobox_matched_cues(
         except Exception as e_sf:
             print(f"⚠️  Cannot read SonoBox WAV (scipy: {e_scipy}; soundfile: {e_sf}); "
                   f"falling back to fixed-frequency synthesis")
-            synthesize_transition_audio(class_changes_log, total_duration, cue_type, output_path, sr=sr)
+            synthesize_transition_audio(class_changes_log, total_duration, mode, output_path, sr=sr)
             return
 
     # Normalise to float32 mono
@@ -297,12 +335,12 @@ def synthesize_sonobox_matched_cues(
         e for e in class_changes_log
         if e.get("to_class") != 0
     ]
-    print(f"🔬 Analysing {len(tissue_entries)} tissue-entry events for {cue_type} …")
+    print(f"🔬 Analysing {len(tissue_entries)} tissue-entry events for {mode} …")
 
-    # Pre-compute per-class partials for Cue 2
+    # Pre-compute per-class partials for transition_earcon
     class_refs: dict[int, tuple[np.ndarray, np.ndarray, float]] = {}
-    if cue_type == "cue2" and tissue_entries:
-        print("   Computing class reference partials for Cue 2 …")
+    if mode == "transition_earcon" and tissue_entries:
+        print("   Computing class reference partials for transition_earcon …")
         class_refs = _compute_class_reference_partials(
             tissue_entries, sb_data, sb_sr, analysis_window_s,
         )
@@ -315,7 +353,7 @@ def synthesize_sonobox_matched_cues(
         target_cls  = int(event["to_class"])
 
         # --- frequency + timbre ---
-        if cue_type == "cue1":
+        if mode == "transition_transient":
             # Extract partials at the transition moment
             freqs, amps, sb_rms = _extract_spectral_partials(
                 sb_data, sb_sr, t_sec, analysis_window_s,
@@ -345,7 +383,7 @@ def synthesize_sonobox_matched_cues(
         track /= peak
 
     wavfile.write(output_path, sr, track)
-    print(f"🎵 Synthesized SonoBox-matched {cue_type} ({len(tissue_entries)} events) → {output_path}")
+    print(f"🎵 Synthesized SonoBox-matched {mode} ({len(tissue_entries)} events) → {output_path}")
 
 
 # ── Offline synthesis — fixed-frequency fallback ──────────────────────────────
@@ -353,13 +391,11 @@ def synthesize_sonobox_matched_cues(
 def synthesize_transition_audio(
     class_changes_log: list,
     total_duration: float,
-    cue_type: str,
+    mode: str,
     output_path: str,
     sr: int = SR,
 ) -> None:
-    """
-    Render transition events using fixed frequencies (fallback — no SonoBox analysis).
-    """
+    """Render transition events using fixed frequencies (fallback — no SonoBox analysis)."""
     n_samples = int(total_duration * sr) + sr
     track     = np.zeros(n_samples, dtype=np.float32)
 
@@ -369,11 +405,11 @@ def synthesize_transition_audio(
         offset = int(event["time_seconds"] * sr)
         cls    = event["to_class"]
 
-        if cue_type == "cue1":
-            signal, _ = generate_event(freq=_CUE1_LIVE_HZ, attack=0.03, sustain=0.0, decay=0.08)
+        if mode == "transition_transient":
+            signal, _ = generate_event(freq=_TRANSITION_TRANSIENT_LIVE_HZ, attack=0.03, sustain=0.0, decay=0.08)
         else:
             signal, _ = generate_event(
-                freq=_CLASS_LIVE_HZ.get(cls, _CUE1_LIVE_HZ),
+                freq=_CLASS_LIVE_HZ.get(cls, _TRANSITION_TRANSIENT_LIVE_HZ),
                 attack=0.03, sustain=0.05, decay=0.08,
             )
 
@@ -385,23 +421,25 @@ def synthesize_transition_audio(
         track /= peak
 
     wavfile.write(output_path, sr, track)
-    print(f"🎵 Synthesized {cue_type} (fixed-freq fallback, {len(class_changes_log)} events) → {output_path}")
+    print(f"🎵 Synthesized {mode} (fixed-freq fallback, {len(class_changes_log)} events) → {output_path}")
 
 
-# ── Offline synthesis — proximity beep cues (Cue 4 / Cue 5) ────────────────────
+# ── Offline synthesis — proximity beep modes ──────────────────────────────────
 #
-# Unlike Cue 1/2 (one-shot earcons at discrete class-transition events), Cue 4/5
-# are continuous: a beep train whose rate and loudness track the needle's
-# distance to the ILM/RPE boundaries throughout the whole session. They're
-# rendered from a per-frame "distance trace" (see ioct_sonification.py's main
-# loop) rather than from class_changes_log alone.
+# Unlike the transition modes (one-shot earcons at discrete class-transition
+# events), proximity_beep/proximity_beep_tissue_pitch are continuous: a beep
+# train whose rate and loudness track the needle's distance to the ILM/RPE
+# boundaries throughout the whole session. They're rendered from a per-frame
+# "distance trace" (see pipeline/loop.py's FrameLoopOutcome.distance_trace)
+# rather than from class_changes_log alone.
 #
-# Cue 4 — fixed carrier tone; pure proximity information (rate + loudness).
-# Cue 5 — same rate/loudness envelope, but carrier is the per-class SonoBox
-#          median spectral profile, computed exactly as for Cue 2 — so pitch
-#          carries tissue identity while rate/loudness carry proximity.
+# proximity_beep — fixed carrier tone; pure proximity information (rate + loudness).
+# proximity_beep_tissue_pitch — same rate/loudness envelope, but carrier is the
+#     per-class SonoBox median spectral profile, computed exactly as for
+#     transition_earcon — so pitch carries tissue identity while rate/loudness
+#     carry proximity.
 
-_CUE4_CARRIER_HZ = 440.0
+_PROXIMITY_BEEP_CARRIER_HZ = 440.0
 _PROXIMITY_MIN_DISTANCE_PX = 20.0
 _PROXIMITY_MAX_DISTANCE_PX = 100.0
 _PROXIMITY_MIN_PULSE_HZ = 4.0
@@ -410,7 +448,7 @@ _PROXIMITY_QUIET_GAIN = 0.06
 _PROXIMITY_PLATEAU_GAIN = 1.0
 _PROXIMITY_RPE_FALLOFF_PX = 12.0
 _PROXIMITY_BEEP_DURATION_S = 0.05
-_PROXIMITY_CONTROL_HZ = 400.0  # bumped from 200Hz so beep-onset timing stays precise up to the new 50Hz pulse-rate ceiling
+_PROXIMITY_CONTROL_HZ = 400.0  # samples/sec for the beep-scheduling phase accumulator; keeps onset timing precise up to the 50Hz pulse-rate ceiling
 
 
 def _build_trace_interpolators(distance_trace: list):
@@ -475,12 +513,12 @@ def _render_beep(freqs, amps, gain: float, sr: int, duration: float = _PROXIMITY
 def synthesize_proximity_cue(
     distance_trace: list,
     total_duration: float,
-    cue_type: str,
+    mode: str,
     output_path: str,
     *,
     sonobox_wav_path: str | None = None,
     class_changes_log: list | None = None,
-    fixed_carrier_hz: float = _CUE4_CARRIER_HZ,
+    fixed_carrier_hz: float = _PROXIMITY_BEEP_CARRIER_HZ,
     min_distance: float = _PROXIMITY_MIN_DISTANCE_PX,
     max_distance: float = _PROXIMITY_MAX_DISTANCE_PX,
     min_pulse_hz: float = _PROXIMITY_MIN_PULSE_HZ,
@@ -493,38 +531,48 @@ def synthesize_proximity_cue(
     sr: int = SR,
 ) -> None:
     """
-    Cue 4 / Cue 5 — continuous proximity beep.
+    Render proximity_beep or proximity_beep_tissue_pitch — a continuous
+    proximity beep train.
 
     Beep RATE increases as the needle approaches the ILM (absolute distance,
     while still in the vitreous); once past the ILM, rate tracks *relative*
     depth toward the RPE — dist_to_rpe as a fraction of the local ILM-to-RPE
     thickness — landing at min_pulse_hz right after the ILM crossing and
-    ramping to max_pulse_hz at the RPE, same mapping as Cue 6's SonoBox
-    excitation rate (see psychoacoustics.proximity_cues.map_rpe_relative_pulse_rate).
+    ramping to max_pulse_hz at the RPE, the same mapping SonoBox's own
+    proximity-driven excitation rate uses (see
+    psychoacoustics.proximity_cues.map_rpe_relative_pulse_rate).
     Beep LOUDNESS ramps up approaching the ILM, plateaus between ILM and RPE,
     then falls off quickly once the RPE is crossed (map_state_to_loudness).
 
-    Cue 4 uses one fixed carrier tone for every beep (pure proximity cue, no
-    tissue-identity information).
-    Cue 5 uses the same rate/loudness envelope, but the carrier is the
-    per-class SonoBox spectral profile (median partials), computed exactly as
-    for Cue 2 — so pitch tells you *what tissue*, rate/loudness tell you *how
-    close*.
+    proximity_beep uses one fixed carrier tone for every beep (pure proximity
+    cue, no tissue-identity information).
+    proximity_beep_tissue_pitch uses the same rate/loudness envelope, but the
+    carrier is the per-class SonoBox spectral profile (median partials),
+    computed exactly as for transition_earcon — so pitch tells you *what
+    tissue*, rate/loudness tell you *how close*.
 
-    `distance_trace` is a list of per-frame dicts (one per processed OCT
-    frame), each with keys: time, dist_to_ilm, dist_to_rpe, region,
-    current_class.
+    Args:
+        distance_trace: list of per-frame dicts (one per processed OCT
+            frame), each with keys: time, dist_to_ilm, dist_to_rpe, region,
+            current_class. See pipeline/loop.py's FrameLoopOutcome.
+        total_duration: length of the output track, in seconds.
+        mode: "proximity_beep" or "proximity_beep_tissue_pitch".
+        output_path: where to write the rendered WAV.
+        sonobox_wav_path: required for proximity_beep_tissue_pitch (source of
+            the per-class carrier partials); ignored for proximity_beep.
+        class_changes_log: required for proximity_beep_tissue_pitch, to locate
+            tissue-entry events for the per-class partial analysis.
     """
     if not distance_trace:
-        print(f"⚠️  No proximity trace recorded; skipping {cue_type}")
+        print(f"⚠️  No proximity trace recorded; skipping {mode}")
         return
-    if cue_type not in ("cue4", "cue5"):
-        raise ValueError(f"synthesize_proximity_cue only handles cue4/cue5, got {cue_type!r}")
+    if mode not in ("proximity_beep", "proximity_beep_tissue_pitch"):
+        raise ValueError(f"synthesize_proximity_cue only handles proximity_beep/proximity_beep_tissue_pitch, got {mode!r}")
 
     class_refs: dict = {}
-    if cue_type == "cue5":
+    if mode == "proximity_beep_tissue_pitch":
         if not sonobox_wav_path or not os.path.exists(sonobox_wav_path):
-            print("⚠️  Cue 5 needs the SonoBox recording for per-class carriers; falling back to fixed carrier")
+            print("⚠️  proximity_beep_tissue_pitch needs the SonoBox recording for per-class carriers; falling back to fixed carrier")
         else:
             try:
                 sb_sr, sb_data = wavfile.read(sonobox_wav_path)
@@ -536,10 +584,10 @@ def synthesize_proximity_cue(
                     sb_data = sb_data.astype(np.float32)
                 tissue_entries = [e for e in (class_changes_log or []) if e.get("to_class") != 0]
                 if tissue_entries:
-                    print("   Computing class reference partials for Cue 5 (same method as Cue 2) …")
+                    print("   Computing class reference partials for proximity_beep_tissue_pitch (same method as transition_earcon) …")
                     class_refs = _compute_class_reference_partials(tissue_entries, sb_data, sb_sr)
             except Exception as e:
-                print(f"⚠️  Could not compute Cue 5 class carriers ({e}); falling back to fixed carrier")
+                print(f"⚠️  Could not compute proximity_beep_tissue_pitch class carriers ({e}); falling back to fixed carrier")
 
     dist_ilm_at, dist_rpe_at, region_at, class_at = _build_trace_interpolators(distance_trace)
 
@@ -575,7 +623,7 @@ def synthesize_proximity_cue(
         phase += pulse_hz * control_dt
         if phase >= 1.0:
             phase -= 1.0
-            if cue_type == "cue5" and class_refs:
+            if mode == "proximity_beep_tissue_pitch" and class_refs:
                 freqs, amps, _ = class_refs.get(class_at(t), (fixed_freqs, fixed_amps, 0.0))
             else:
                 freqs, amps = fixed_freqs, fixed_amps
@@ -592,4 +640,4 @@ def synthesize_proximity_cue(
         track /= peak
 
     wavfile.write(output_path, sr, track)
-    print(f"🎵 Synthesized {cue_type} proximity beep ({n_beeps} beeps) → {output_path}")
+    print(f"🎵 Synthesized {mode} ({n_beeps} beeps) → {output_path}")

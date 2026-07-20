@@ -1,3 +1,4 @@
+"""ILM/RPE boundary-line extraction, spline extrapolation/fitting, and consistency checks against the segmentation classes."""
 import numpy as np
 from scipy.interpolate import UnivariateSpline
 import matplotlib.pyplot as plt  # For debugging visualizations
@@ -214,6 +215,12 @@ def extrapolate_rpe_and_ilm(seg_mask, extrapolate_distance=20):
     return out_seg
 
 def segmentation_line_confidence(seg, fitted_line, reference_line, label, sigma_L=8.0):
+    """
+    Confidence in [0, 1] for a fitted boundary line: how much of `seg`
+    actually has `label` where expected (coverage) times how close
+    `fitted_line` tracks `reference_line` where it does (exponential decay
+    with scale `sigma_L`).
+    """
     valid_mask = (seg == label).any(axis=0)
 
     # coverage = valid_mask.sum() / valid_mask.shape[0]
@@ -305,6 +312,14 @@ def update_fitted_line(
     ref_alpha=0.05,
     thickness=10,
 ):
+    """
+    One step of confidence-weighted ILM/RPE line fitting: extrapolate this
+    frame's raw segmentation, blend it into `state["prior"]` (weighted by
+    segmentation_line_confidence against `state["reference"]`), and slowly
+    drift `state["reference"]` toward the prior. Mutates `state` in place;
+    used by the background spline-fitting worker (see pipeline.base
+    start_spline_worker/queue_spline_task).
+    """
     # --- Extrapolate ---
     seg_ext = extrapolate_rpe_and_ilm(seg, extrapolate_distance)
 
@@ -381,6 +396,7 @@ def project_monotonic(y_targets, eps=1.0):
     return y_proj
 
 def calculate_target_thickness(seg_img, ILM):
+    """Average ILM-label thickness (in px) across columns where the ILM line is defined; falls back to 5 if none are."""
     thickness = 0
     cols = 0
     for x in range (seg_img.shape[1]):

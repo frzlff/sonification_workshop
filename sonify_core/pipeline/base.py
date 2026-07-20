@@ -1,3 +1,20 @@
+"""
+BaseIOCTSonification: the core session driving one OCT sequence through
+tracking, segmentation, mass-spring sound-model setup, and SonoBox's
+lifecycle. VariableRateIOCTSonifier (bottom of this file) is the concrete
+subclass the entry point uses, adding the dual-rate (A-scan / ILM-RPE)
+excitation timers.
+
+Session lifecycle, roughly in call order (see ioct_sonification.run_sonification):
+    1. __init__                        — configure grid size, ranges, simulator path, etc.
+    2. prepare_offline_initial_data     — load frame 0 (+ its segmentation).
+    3. prepare_initial_geometry         — fit initial ILM/RPE lines, ROI, rotation.
+    4. initialize_sound_model_setup     — classify patches, size masses/stiffness/damping.
+    5. start_simulator / show_startup_preview — launch SonoBox, let it boot.
+    6. start_sonification_timer         — start the A-scan / ILM-RPE excitation threads.
+    7. per frame: load_frame_at_index, load_runtime_segmentation, process_frame_once.
+    8. stop_sonification_timer, stop_spline_worker — tear down background threads.
+"""
 from __future__ import annotations
 
 import copy
@@ -31,6 +48,7 @@ from segmentation.segment_bscan import extrapolate_retina, thicken_rpe_down
 from pipeline.init import add_ILM_RPE_drivers, sound_model_config_init
 from osc_communication.sonification_main import sonify_ascan, sonify_ILM_RPE
 from pipeline.state import LiveSonificationState
+from psychoacoustics.proximity_cues import map_rpe_relative_pulse_rate
 from utils.util import (
     adjust_roi,
     compute_and_rotate_patch_centers,
@@ -48,6 +66,7 @@ except ImportError:  # pragma: no cover - optional dependency in some environmen
 
 @dataclass
 class OfflineInitialData:
+    """Return value of prepare_offline_initial_data(): the sequence's frame list and first frame/segmentation."""
     frame_files: list
     seg_files_path: str
     seg_files: list
@@ -62,6 +81,7 @@ class OfflineInitialData:
 
 @dataclass
 class InitialGeometry:
+    """Return value of prepare_initial_geometry(): fitted ILM/RPE lines, ROI, and the rotation aligning tissue horizontally."""
     frame_0: np.ndarray
     seg_img_0: np.ndarray
     ilm_line: np.ndarray
@@ -77,6 +97,7 @@ class InitialGeometry:
 
 @dataclass
 class SoundModelSetup:
+    """Return value of initialize_sound_model_setup(): the mass-spring grid's per-node class/mass/stiffness/damping assignment."""
     roi: tuple | None
     frame_roi: np.ndarray | None
     seg_roi: np.ndarray | None
@@ -158,6 +179,14 @@ def spline_fitting_worker(input_queue, output_queue, stop_event=None, debug=Fals
 
 
 class BaseIOCTSonification:
+    """
+    One OCT-sequence sonification session: needle tracking, boundary fitting,
+    mass-spring sound-model setup, and the SonoBox subprocess/OSC lifecycle.
+    See the module docstring for the call-order overview. Use the concrete
+    subclass VariableRateIOCTSonifier (bottom of this file), which adds the
+    dual-rate excitation timers the entry point drives.
+    """
+
     def __init__(
         self,
         *,
@@ -178,6 +207,26 @@ class BaseIOCTSonification:
         sonification_rate: float = 25.0,
         ilm_rpe_rate: float = 12.0,
     ):
+        """
+        Args:
+            num_nodes_x, num_nodes_y: mass-spring grid resolution.
+            extend_roi_to_needle_tip: extend the ROI down to the tracked
+                needle tip (used for non-injection sequences).
+            add_margin_to_roi: pixel margin added around the fitted ROI.
+            sep_f_components: sonify A-scan forces as separate components.
+            static_mapping_type: "intensity" | "dRPE" | "dClass" — how static
+                mass/stiffness/damping are assigned per node class.
+            separate_ilm: give the ILM boundary its own node class.
+            ranges: key into settings_sonify.RANGE_PARAMS_ALL.
+            simulator_path: path to the SonoBox launch script.
+            include_retina_in_ilm_rpe_drivers: include retina nodes as ILM/RPE OSC drivers.
+            thickness_statistic: aggregation used for retina thickness estimates.
+            use_confidence_weights: drive OSC jitter from segmentation confidence.
+            target_resolution: (width, height) frames are rescaled to.
+            max_needle_position_jump: pixel cap on per-frame needle-tracking jumps.
+            sonification_rate: Hz, default A-scan excitation rate.
+            ilm_rpe_rate: Hz, ILM/RPE boundary excitation rate.
+        """
         self.num_nodes_x = num_nodes_x
         self.num_nodes_y = num_nodes_y
         self.extend_roi_to_needle_tip = extend_roi_to_needle_tip
@@ -233,6 +282,7 @@ class BaseIOCTSonification:
         self._ilm_rpe_gain: float = 0.4   # fraction of ramped f_ILM sent to synth
 
     def log_info(self, message):
+        """Log at info level via self.get_logger() if a subclass provides one, else print()."""
         logger = self._get_logger()
         if logger is not None:
             logger.info(message)
@@ -240,6 +290,7 @@ class BaseIOCTSonification:
             print(message)
 
     def log_warn(self, message):
+        """Log at warning level via self.get_logger() if a subclass provides one, else print()."""
         logger = self._get_logger()
         if logger is not None:
             logger.warn(message)
@@ -247,6 +298,7 @@ class BaseIOCTSonification:
             print(message)
 
     def log_error(self, message):
+        """Log at error level via self.get_logger() if a subclass provides one, else print()."""
         logger = self._get_logger()
         if logger is not None:
             logger.error(message)
@@ -260,6 +312,7 @@ class BaseIOCTSonification:
         return None
 
     def reset_tracking_state(self):
+        """Clear needle-tracking history (tip position, speed, deformation) — e.g. before reusing a session for a new sequence."""
         self.prev_tip_pos = None
         self.prev_needle_pos_for_speed = None
         self.prev_def_amount = 0
@@ -273,6 +326,13 @@ class BaseIOCTSonification:
         seg_predicate=None,
         fallback_loader=None,
     ):
+        """
+        Load a sequence's frame list and first frame (+ its segmentation, from
+        a sibling `<folder><seg_folder_suffix>` directory if present, else via
+        `fallback_loader(frame_path, frame)`).
+
+        Returns an OfflineInitialData, or None if `folder` has no readable frames.
+        """
         frame_files = self.list_frame_files(folder)
         if not frame_files:
             return None
@@ -314,10 +374,17 @@ class BaseIOCTSonification:
 
     @staticmethod
     def list_frame_files(folder, suffixes=(".jpg", ".png")):
+        """Sorted filenames (not full paths) of B-scan images directly inside `folder`."""
         return sorted([f for f in os.listdir(folder) if f.endswith(suffixes)])
 
     @staticmethod
     def list_segmentation_files(folder, seg_folder_suffix="_segmentation", predicate=None):
+        """
+        Look for precomputed segmentation masks in the sibling directory
+        `<folder><seg_folder_suffix>` (e.g. "injection_000_segmentation" next
+        to "injection_000"). Returns (seg_files_path, sorted_seg_filenames);
+        seg_filenames is empty if that sibling doesn't exist.
+        """
         seg_files_path = os.path.join(os.path.dirname(folder), os.path.basename(folder) + seg_folder_suffix)
         seg_files = []
         if os.path.exists(seg_files_path):
@@ -329,6 +396,12 @@ class BaseIOCTSonification:
         return seg_files_path, seg_files
 
     def load_segmentation_from_source(self, seg_file=None, *, fallback_loader=None, default_confidence=1.0):
+        """
+        Load a segmentation mask from `seg_file` if given and it exists, else
+        call `fallback_loader()` (returning either a mask array, or an
+        (mask, confidence) tuple — e.g. live ONNX inference). Normalizes
+        whatever mask is found. Returns (seg_img_or_None, confidence).
+        """
         seg_img = None
         confidence = default_confidence
 
@@ -347,6 +420,7 @@ class BaseIOCTSonification:
         return seg_img, confidence
 
     def load_frame_at_index(self, folder, frame_files, index):
+        """Load and (if target_resolution was set and differs) resize frame `frame_files[index]`. Returns (frame_path, frame_or_None)."""
         frame_file = os.path.join(folder, frame_files[index])
         frame = cv2.imread(frame_file)
         if frame is None:
@@ -358,6 +432,7 @@ class BaseIOCTSonification:
         return frame_file, frame
 
     def load_runtime_segmentation(self, seg_file=None, *, fallback_loader=None, cls_to_use=None):
+        """Like load_segmentation_from_source, plus extrapolate_retina(cls_to_use) to fill in the retina class from ILM/RPE, for use during the per-frame loop."""
         seg_img, confidence = self.load_segmentation_from_source(
             seg_file,
             fallback_loader=fallback_loader,
@@ -454,6 +529,12 @@ class BaseIOCTSonification:
         margin=None,
         extend_tip=None,
     ):
+        """
+        From the first frame + its segmentation: fit initial ILM/RPE lines,
+        compute the rotation that aligns tissue horizontally, and derive the
+        ROI to sonify. Sets self.M/self.angle as a side effect (used by
+        later per-frame processing). Returns an InitialGeometry.
+        """
         seg_img_0, ilm_line, rpe_line, baseline_thickness = self.prepare_initial_segmentation(
             seg_img_0,
             rpe_thickness_pixels=rpe_thickness_pixels,
@@ -750,6 +831,13 @@ class BaseIOCTSonification:
         debug=False,
         range_params_all=RANGE_PARAMS_ALL,
     ):
+        """
+        From an InitialGeometry: classify each mass-spring node's tissue
+        class, locate the ILM/RPE node-row bounds, and size masses/
+        stiffness/damping per class from `range_params_all[self.ranges]`.
+        Sets self.rotated_patch_centers/patch_centers_class/class2_mask/
+        scales/node_info as a side effect. Returns a SoundModelSetup.
+        """
         roi = geometry.roi
         if roi is None:
             raise ValueError("ROI must be defined before sound model initialization")
@@ -843,6 +931,7 @@ class BaseIOCTSonification:
         return range_params, self.scales
 
     def start_spline_worker(self, debug=False):
+        """Start the background thread that fits ILM/RPE splines to segmentation masks off the main frame loop. Returns the Thread."""
         self.spline_input_queue = queue.Queue(maxsize=3)
         self.spline_output_queue = queue.Queue(maxsize=10)
         self.spline_stop_event = threading.Event()
@@ -855,6 +944,7 @@ class BaseIOCTSonification:
         return self.spline_thread
 
     def queue_spline_task(self, frame_index, seg_img_current):
+        """Submit a frame's segmentation for background spline fitting; drops the task (returns False) if the queue is full."""
         if self.spline_input_queue is None:
             return False
         try:
@@ -865,6 +955,7 @@ class BaseIOCTSonification:
             return False
 
     def collect_recent_spline_results(self, frame_index, *, max_age=10):
+        """Drain the spline worker's output queue, keeping only results within `max_age` frames of `frame_index` (stale results are discarded)."""
         results = []
         if self.spline_output_queue is None:
             return results
@@ -882,6 +973,7 @@ class BaseIOCTSonification:
         return results
 
     def clear_spline_queues(self):
+        """Drain both spline queues without processing their contents (e.g. before reuse or shutdown)."""
         for work_queue in (self.spline_input_queue, self.spline_output_queue):
             if work_queue is None:
                 continue
@@ -896,6 +988,7 @@ class BaseIOCTSonification:
                     pass
 
     def stop_spline_worker(self, timeout=2.0):
+        """Signal the spline worker thread to stop and join it (up to `timeout` seconds)."""
         if self.spline_stop_event is not None:
             self.spline_stop_event.set()
         if self.spline_input_queue is not None:
@@ -907,6 +1000,17 @@ class BaseIOCTSonification:
             self.spline_thread.join(timeout=timeout)
 
     def start_simulator(self, *, suppress_output=False, new_process_group=False, log_path=None):
+        """
+        Launch self.simulator_path (SonoBox) as a subprocess.
+
+        Args:
+            suppress_output: redirect its stdout/stderr to DEVNULL (ignored if log_path is set).
+            new_process_group: os.setsid the child, so kill_process_processing
+                can later signal it and every process it spawns together.
+            log_path: if given, redirect stdout/stderr to this file instead.
+
+        Returns the subprocess.Popen handle.
+        """
         kwargs = {}
         if log_path:
             log_file = open(log_path, "w")
@@ -920,12 +1024,23 @@ class BaseIOCTSonification:
         return subprocess.Popen([self.simulator_path], **kwargs)
 
     @staticmethod
-    def show_startup_preview(frame, *, wait_ms=0, window_name="Press any key to start sonification"):
+    def show_startup_preview(frame, *, wait_ms=0, window_name="Press any key to start sonification", headless=False):
+        """
+        Grace period before the main loop starts hammering SonoBox with OSC
+        messages, giving its JVM/audio device time to finish booting. When
+        headless, keep the same wait (just via sleep, no GUI window/backend
+        needed) instead of skipping it outright.
+        """
+        if headless:
+            if wait_ms > 0:
+                time.sleep(wait_ms / 1000.0)
+            return
         cv2.imshow(window_name, frame)
         cv2.waitKey(wait_ms)
         cv2.destroyAllWindows()
 
     def filter_tracked_tip(self, tracked_tip, *, max_jump=None):
+        """Reject a tracked needle-tip position if it jumped more than `max_jump` px since the last accepted one (returns the previous position instead — noise suppression)."""
         if tracked_tip is None:
             return None
 
@@ -941,6 +1056,7 @@ class BaseIOCTSonification:
         return new_tip_pos
 
     def find_closest_node_and_class(self, needle_tip_pos, rotated_patch_centers, patch_centers_class):
+        """Find the mass-spring node nearest the needle tip. Returns (node_pos, node_index, signed_distance, node_class); all None/0 if needle_tip_pos is (None, None)."""
         closest_node_pos = None
         closest_node_index = None
         dist = 0
@@ -1042,6 +1158,7 @@ class BaseIOCTSonification:
         return pos.reshape((-1, 2)), ilm_line, rpe_line, confidence
 
     def smooth_force_values(self, new_f_ilm, new_f_rpe, *, alpha=0.2, decay_rate=0.02):
+        """Exponential smoothing of f_ilm/f_rpe (factor `alpha`), decaying toward 0 when the raw value is near-zero. Returns (smoothed_f_ilm, smoothed_f_rpe)."""
         current_smooth_ilm, current_smooth_rpe = self._prev_f_smoothed
         smoothed_ilm = alpha * new_f_ilm + (1 - alpha) * current_smooth_ilm
         smoothed_rpe = alpha * new_f_rpe + (1 - alpha) * current_smooth_rpe
@@ -1056,6 +1173,7 @@ class BaseIOCTSonification:
 
     @staticmethod
     def calculate_ramp_intensity(*, is_active, ramp_counter, sonification_rate, ramp_duration, min_intensity=0.15, max_intensity=1.0):
+        """Smoothstep-ramped intensity from min_intensity to max_intensity over `ramp_duration` seconds of activity (0 if not active); see update_ramp_state for `ramp_counter`."""
         if not is_active:
             return 0.0
 
@@ -1069,6 +1187,7 @@ class BaseIOCTSonification:
 
     @staticmethod
     def update_ramp_state(current_active, ramp_counter, requested_active):
+        """Advance (is_active, ramp_counter) one step: resets the counter on activation, increments while active, zeroes on deactivation."""
         if requested_active and not current_active:
             return True, 0
         if requested_active and current_active:
@@ -1243,6 +1362,7 @@ class BaseIOCTSonification:
 
     @staticmethod
     def create_class_change_record(frame_index, prev_class, current_class, needle_tip_pos, start_time):
+        """Build one class_changes_log entry (frame index, elapsed time since `start_time`, from/to class, needle position)."""
         elapsed_seconds = time.time() - start_time
         return {
             "frame": frame_index,
@@ -1254,6 +1374,12 @@ class BaseIOCTSonification:
 
     @staticmethod
     def buffer_video_frame(video_frames_buffer, frame, video_start_time, *, audio_started, start_audio_callback):
+        """
+        Append (frame copy, timestamp-since-first-frame) to video_frames_buffer
+        in place, starting audio recording (via `start_audio_callback()`) on
+        the very first frame so video and audio timelines are aligned.
+        Returns (video_start_time, audio_started), updated.
+        """
         current_time = time.time()
         if video_start_time is None:
             video_start_time = current_time
@@ -1263,3 +1389,71 @@ class BaseIOCTSonification:
         frame_timestamp = current_time - video_start_time
         video_frames_buffer.append((frame.copy(), frame_timestamp))
         return video_start_time, audio_started
+
+
+class VariableRateIOCTSonifier(BaseIOCTSonification):
+    """Offline (folder-based) physics-based sonifier with dual-rate threading."""
+
+    def __init__(self, *, sonification_rate, ilm_rpe_rate, **kwargs):
+        super().__init__(sonification_rate=sonification_rate, ilm_rpe_rate=ilm_rpe_rate, **kwargs)
+        self._stop_event = threading.Event()
+        self._ilm_rpe_stop_event = threading.Event()
+        self._timer_thread = None
+        self._ilm_rpe_thread = None
+
+    def start_sonification_timer(self, *, ascan_rate_provider=None):
+        """
+        ascan_rate_provider: optional callable returning the current A-scan
+        excitation rate in Hz. When given, the A-scan timer re-reads it every
+        iteration instead of using a fixed self.sonification_rate — this is
+        how the "sonobox_proximity_rate" mode drives SonoBox's excitation
+        cadence from live distance-to-ILM/RPE instead of a constant rate (see
+        sonobox_proximity_rate_ascan_provider). The ILM/RPE timer is unaffected.
+        """
+        self._stop_event.clear()
+        self._ilm_rpe_stop_event.clear()
+
+        def _worker(callback, rate_hz, stop_event, rate_provider=None):
+            period = 1.0 / rate_hz
+            if rate_provider is None:
+                print(f'🎵 Timer started at {rate_hz}Hz ({period * 1000:.1f}ms period)')
+            else:
+                print(f'🎵 Timer started at variable (distance-driven) rate, starting at {rate_hz}Hz')
+            while not stop_event.is_set():
+                callback()
+                if rate_provider is not None:
+                    period = 1.0 / max(rate_provider(), 0.1)
+                time.sleep(period)
+
+        self._timer_thread = threading.Thread(
+            target=_worker,
+            args=(self.a_scan_callback, self.sonification_rate, self._stop_event, ascan_rate_provider),
+            daemon=True,
+        )
+        self._ilm_rpe_thread = threading.Thread(
+            target=_worker, args=(self.ilm_rpe_callback, self.ilm_rpe_rate, self._ilm_rpe_stop_event, None), daemon=True,
+        )
+        self._timer_thread.start()
+        self._ilm_rpe_thread.start()
+
+    def stop_sonification_timer(self):
+        self._stop_event.set()
+        self._ilm_rpe_stop_event.set()
+        if self._timer_thread:
+            self._timer_thread.join(timeout=1.0)
+        if self._ilm_rpe_thread:
+            self._ilm_rpe_thread.join(timeout=1.0)
+        print('🎵 Sonification timers stopped')
+
+    def sonobox_proximity_rate_ascan_provider(self, *, max_freq):
+        """
+        Build the A-scan rate_provider callable for start_sonification_timer's
+        "sonobox_proximity_rate" mode: reads the live ILM/RPE proximity
+        (written every frame by pipeline.loop.run_frame_loop) and maps it to
+        an excitation rate, instead of a fixed Hz.
+        """
+        def _provider():
+            region, dist_to_ilm, dist_to_rpe = self.live_state.read_for_proximity_rate()
+            return map_rpe_relative_pulse_rate(region, dist_to_ilm, dist_to_rpe, max_freq=max_freq)
+
+        return _provider

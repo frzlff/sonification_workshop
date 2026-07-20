@@ -1,3 +1,4 @@
+"""Live B-scan segmentation via the ONNX model in BScanSeg/, used as a fallback when a sequence has no precomputed segmentation masks."""
 from pathlib import Path
 
 import onnxruntime as ort
@@ -23,32 +24,34 @@ color_map = np.array([
 
 
 def read_bscan_image_as_tensor(path):
-    
+    """Load a B-scan image and preprocess it to the model's (1, 1, 256, 256) grayscale float32 input tensor. Returns (tensor, original_shape)."""
     img = cv2.imread(path)
     orig_shape = img.shape
     img = cv2.resize(img, (256, 256))
     img = img.astype(np.float32) / 255.0
     img = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     input_tensor = img[np.newaxis, np.newaxis, :, :]
-    
+
     return input_tensor, orig_shape
 
 def get_probabilities(bscan_tensor, onnx_session, input_name):
-    
+    """Run the ONNX model on one preprocessed tensor; returns per-class probability maps (squeezed to drop the batch dim)."""
     inputs = {input_name: bscan_tensor}
     outputs = onnx_session.run(None, inputs)
     probs = outputs[0].squeeze()
-    
+
     return probs
 
 
 def segment_bscan(img, threshold=0.5):
+    """
+    Segment a preprocessed B-scan tensor: threshold per-pixel class
+    probabilities, then take the argmax class per pixel. Returns
+    (segmentation, global_confidence), where global_confidence is the mean
+    of each pixel's max class probability.
+    """
     probs = get_probabilities(img, session, input_name)
-    # perturb probabilities to test confidence-based adjustments
     global_confidence = np.mean(np.max(probs, axis=0))
-    # randomly drop it below threshold 10% of the time to simulate low-confidence cases
-    if np.random.rand() < 0.1:
-        global_confidence = 0.4
     thresh_mask = np.zeros_like(probs)
     thresh_mask[probs > threshold] = 1
     probs = probs * thresh_mask
@@ -56,33 +59,15 @@ def segment_bscan(img, threshold=0.5):
     return segmentation, global_confidence
 
 def preprocess_and_segment_bscan(path, threshold=0.9):
+    """Load, segment, and resize a B-scan back to its original resolution, remapping to this pipeline's class ids. Returns (segmentation, global_confidence)."""
     input_tensor, orig_shape = read_bscan_image_as_tensor(path)
     segmentation, global_confidence = segment_bscan(input_tensor, threshold)
     segmentation = cv2.resize(segmentation.astype(np.uint8), (orig_shape[1], orig_shape[0]), interpolation=cv2.INTER_NEAREST)
     segmentation = remap_segments(segmentation)
     return segmentation, global_confidence
 
-def extrapolate_retina(segmentation):
-    # make segmentation == 2 go down rows until it hits segmentation == 3, without overwriting 3
-    # If there is no class 3 below class 2 in the same column, do nothing
-    height, width = segmentation.shape
-    for col in range(width):
-        seg_col = segmentation[:, col]
-        for row in range(height):
-            if seg_col[row] == 2:
-                if not seg_col[row:].unique().contains(3):
-                    # No class 3 below, do nothing
-                    break
-                for k in range(row, height):
-                    if seg_col[k] == 3:
-                        break
-                    seg_col[k] = 2
-                break
-        segmentation[:, col] = seg_col
-
-    return segmentation
-
 def remap_segments(segmentation):
+    """Remap this ONNX model's raw class ids (0=bg, 1=ILM, 2=RPE, 3=needle) to this pipeline's convention (0=bg, 1=needle, 2=ILM, 3=RPE)."""
     remapped = segmentation.copy()
     remapped[segmentation == 0] = 0
     remapped[segmentation == 3] = 1
