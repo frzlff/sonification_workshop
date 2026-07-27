@@ -108,21 +108,32 @@ sonify_core/
                                    the API to use; transmitter.py is the low-level sender).
         settings_sonify.py          Shared constants (range params, node grid, ...).
         sonification_configs/       Sound-model JSON config template.
-        spring_mass_parity/         Python reimplementation of SonoBox's mass-interaction
-                                   physics engine (processing_model.py, built directly from
-                                   processing_sonobox/ + the miPhysics library source, not
-                                   from the JSON schema alone — see that file's docstring
-                                   for the source-verified behaviors), plus a benchmark/demo
-                                   runner (parity_and_timing.py). A numpy-only ground-truth
-                                   reference for validating faster/differentiable
-                                   reimplementations (e.g. a future PINODE) against.
+        spring_mass_parity/         Python + JAX reimplementations of SonoBox's mass-interaction
+                                   physics engine, built directly from processing_sonobox/ +
+                                   the miPhysics library source, not from the JSON schema
+                                   alone — see processing_model.py's docstring for the
+                                   source-verified behaviors. processing_model.py (numpy) is
+                                   the verified ground-truth reference; processing_model_jax.py
+                                   is a differentiable JAX port (checkpointed jax.lax.scan,
+                                   verified to match the numpy engine to ~1e-11) that a
+                                   training loop can backprop through. real_config.py
+                                   reconstructs a REAL session's actual per-node/per-spring
+                                   material values and excitation (not the uniform boot-time
+                                   default) from an OCT sequence folder, by replaying the same
+                                   sonify_core calls a live session makes. parity_and_timing.py
+                                   is a numpy benchmark/demo runner.
         spring_mass_synthesis/      Differentiable spring-mass fitting: given a target
                                    recording and a KNOWN/trusted material-region layout
                                    (explicit_system.py), recover per-region mass/stiffness
                                    by backpropagating through modal synthesis
                                    (jax_modal_fit.py, preferred; modal_synthesis_fit.py,
                                    PyTorch) or a SIREN-PINN (siren_pinn_fit.py) for cases
-                                   the modal assumption breaks. stability_analysis.py checks
+                                   the modal assumption breaks. real_grid_region.py +
+                                   fit_real_topology.py do the same for the REAL grid topology
+                                   (spring_mass_parity/processing_model_jax.py) instead of a
+                                   1D chain — the actual end use case: given a real recording
+                                   plus its driving trajectory, recover a spring-mass model
+                                   that reproduces it. stability_analysis.py checks
                                    a fitted system's pole margins / resonant loudness /
                                    Floquet stability; render_and_analyze.py exports wav +
                                    mel-spectrogram comparisons. Separate from
@@ -133,6 +144,12 @@ sonify_core/
         simulator_script.sh         Launches/mutes the exported SonoBox binary — see
                                    "Running the sonification" below.
 processing_sonobox/            SonoBox itself (Processing/Java source + exported binary).
+bench/                         ForwardPassBenchmark.java — standalone forward-pass throughput
+                               benchmark for the real Java engine (SonoBox.jar/miPhysics.jar,
+                               no Processing/OSC/audio layer), for comparison against
+                               spring_mass_parity's numpy/JAX engines. Deliberately NOT inside
+                               processing_sonobox/ (Processing auto-scans .java files in a
+                               sketch folder as sketch tabs). Run via bench/run_bench.sh.
 weights/                       Gitignored model weights, one subfolder per model
                                (e.g. weights/BScanSeg/segmentation.onnx).
 ```

@@ -67,3 +67,4 @@ processing_sonobox/code/
 *.npz
 .vscode
 runs
+*.class
