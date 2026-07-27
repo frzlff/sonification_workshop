@@ -1,8 +1,12 @@
+# CPU-only. For GPU, follow https://docs.jax.dev/en/latest/installation.html
+# (e.g. `pip install -U "jax[cuda12]"`) instead -- see README's Environment Setup.
+jax>=0.4.20
 librosa==0.10.2.post1
 matplotlib==3.10.8
 numpy
 onnxruntime==1.23.2
 opencv-python
+optax>=0.1.7
 pandas
 pytest
 python-osc==1.9.3
@@ -10,3 +14,4 @@ scikit-learn==1.8.0
 scipy
 sounddevice
 soundfile
+torch>=2.0

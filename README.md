@@ -26,6 +26,15 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
+`requirements.txt` installs plain `jax`, which is **CPU-only** — `pip install jax` alone never pulls in GPU support, regardless of what hardware is present. To run [spring_mass_synthesis/jax_modal_fit.py](./sonify_core/src/spring_mass_synthesis/jax_modal_fit.py)
+on an NVIDIA GPU, follow the CUDA install instructions at
+https://docs.jax.dev/en/latest/installation.html (e.g. `pip install -U "jax[cuda12]"`)
+instead of/after the plain `jax` from requirements.txt. Verify with:
+
+```bash
+python -c "import jax; print(jax.devices())"   # should list a CudaDevice, not just Cpu
+```
+
 ## Data
 
 The data used in this project is available at:
@@ -99,6 +108,26 @@ sonify_core/
                                    the API to use; transmitter.py is the low-level sender).
         settings_sonify.py          Shared constants (range params, node grid, ...).
         sonification_configs/       Sound-model JSON config template.
+        spring_mass_parity/         Python reimplementation of SonoBox's mass-interaction
+                                   physics engine (processing_model.py, built directly from
+                                   processing_sonobox/ + the miPhysics library source, not
+                                   from the JSON schema alone — see that file's docstring
+                                   for the source-verified behaviors), plus a benchmark/demo
+                                   runner (parity_and_timing.py). A numpy-only ground-truth
+                                   reference for validating faster/differentiable
+                                   reimplementations (e.g. a future PINODE) against.
+        spring_mass_synthesis/      Differentiable spring-mass fitting: given a target
+                                   recording and a KNOWN/trusted material-region layout
+                                   (explicit_system.py), recover per-region mass/stiffness
+                                   by backpropagating through modal synthesis
+                                   (jax_modal_fit.py, preferred; modal_synthesis_fit.py,
+                                   PyTorch) or a SIREN-PINN (siren_pinn_fit.py) for cases
+                                   the modal assumption breaks. stability_analysis.py checks
+                                   a fitted system's pole margins / resonant loudness /
+                                   Floquet stability; render_and_analyze.py exports wav +
+                                   mel-spectrogram comparisons. Separate from
+                                   spring_mass_parity/ — this track fits a differentiable
+                                   model to audio, it doesn't reimplement SonoBox's engine.
     test/                       pytest suite for the modules above — see "Tests" below.
     scripts/
         simulator_script.sh         Launches/mutes the exported SonoBox binary — see

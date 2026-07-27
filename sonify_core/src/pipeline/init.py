@@ -56,7 +56,7 @@ def compute_listeners(classes_per_patch, target_classes=[2, 3]):
 
     return unique_listeners
 
-def sound_model_config_init(ROI, frame_roi, seg_roi, num_nodes_x=16, num_nodes_y=16, classes=None):
+def sound_model_config_init(ROI, frame_roi, seg_roi, num_nodes_x=5, num_nodes_y=60, classes=None):
     """
         Initialize sound model configuration
         based on ROI and image patch.
