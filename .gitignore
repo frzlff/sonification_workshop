@@ -35,7 +35,7 @@ unsupervised_son/reconstruction_plots
 #/sonify_core/synthetic_dataset
 sonify_core/synthetic_dataset/base_case_data_dynamic
 sonify_core/synthetic_dataset/base_case_data_static
-data
+/data
 /weights
 sonify_core/runs
 sonify_core/runs_old

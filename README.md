@@ -26,7 +26,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-`requirements.txt` installs plain `jax`, which is **CPU-only** — `pip install jax` alone never pulls in GPU support, regardless of what hardware is present. To run [spring_mass_synthesis/jax_modal_fit.py](./sonify_core/src/spring_mass_synthesis/jax_modal_fit.py)
+`requirements.txt` installs plain `jax`, which is **CPU-only** — `pip install jax` alone never pulls in GPU support, regardless of what hardware is present. To run [diff_spring_mass/jax_modal_fit.py](./sonify_core/src/diff_spring_mass/jax_modal_fit.py)
 on an NVIDIA GPU, follow the CUDA install instructions at
 https://docs.jax.dev/en/latest/installation.html (e.g. `pip install -U "jax[cuda12]"`)
 instead of/after the plain `jax` from requirements.txt. Verify with:
@@ -91,7 +91,13 @@ sonify_core/
         segmentation/               Live ONNX B-scan segmentation (inference.py, reading
                                    weights/BScanSeg/) and segmentation post-processing
                                    (segment_bscan.py).
-        psychoacoustics/
+        event_sonification/          Event-driven sonification: discrete sound events synthesized
+                                   from hooks the pipeline fires (a tissue-transition, a proximity
+                                   sample) — as opposed to pipeline/transport's continuous
+                                   physical-model sonification via SonoBox. (Formerly named
+                                   "psychoacoustics" — renamed because that described the
+                                   perceptual-science methods a couple of these modules borrow,
+                                   not what the package does.)
             proximity_cues.py       Shared distance-to-ILM/RPE math (region classification,
                                    pulse-rate/loudness mappings) — the single source of
                                    truth every proximity-driven mode uses.
@@ -104,41 +110,80 @@ sonify_core/
             processing_utils.py      SonoBox subprocess lifecycle (launch/kill, WAV
                                    finalization, header repair).
             util.py, audio_util.py   Geometry/ROI helpers, spectrogram rendering.
-        osc_communication/          OSC message layer to SonoBox (sonification_main.py is
-                                   the API to use; transmitter.py is the low-level sender).
+        transport/                   Adapters + ports (dependency injection) for everything the
+                                   pipeline talks to over a wire or a model — see "Adapters &
+                                   dependency injection" below.
+            ports.py                 SoundEngineTransport / SegmentationBackend Protocols —
+                                   what pipeline/ code actually depends on.
+            osc_transport.py         OSCTransport — the SoundEngineTransport that talks to
+                                   SonoBox over OSC (formerly osc_communication/sonification_main.py).
+            osc_raw_client.py        OSC_Transmitt_Process — raw per-message OSC sender
+                                   OSCTransport wraps (formerly osc_communication/transmitter.py).
+            null_transport.py        NullTransport — no-op default; constructing a session
+                                   never has an OSC/SonoBox side effect unless a real
+                                   transport is explicitly injected.
+            onnx_segmentation.py     OnnxSegmentationBackend — the ONNX B-scan model,
+                                   loaded once at construction (not at import time).
         settings_sonify.py          Shared constants (range params, node grid, ...).
         sonification_configs/       Sound-model JSON config template.
-        spring_mass_parity/         Python + JAX reimplementations of SonoBox's mass-interaction
-                                   physics engine, built directly from processing_sonobox/ +
-                                   the miPhysics library source, not from the JSON schema
-                                   alone — see processing_model.py's docstring for the
-                                   source-verified behaviors. processing_model.py (numpy) is
-                                   the verified ground-truth reference; processing_model_jax.py
-                                   is a differentiable JAX port (checkpointed jax.lax.scan,
-                                   verified to match the numpy engine to ~1e-11) that a
-                                   training loop can backprop through. real_config.py
-                                   reconstructs a REAL session's actual per-node/per-spring
-                                   material values and excitation (not the uniform boot-time
-                                   default) from an OCT sequence folder, by replaying the same
-                                   sonify_core calls a live session makes. parity_and_timing.py
-                                   is a numpy benchmark/demo runner.
-        spring_mass_synthesis/      Differentiable spring-mass fitting: given a target
-                                   recording and a KNOWN/trusted material-region layout
-                                   (explicit_system.py), recover per-region mass/stiffness
-                                   by backpropagating through modal synthesis
-                                   (jax_modal_fit.py, preferred; modal_synthesis_fit.py,
-                                   PyTorch) or a SIREN-PINN (siren_pinn_fit.py) for cases
-                                   the modal assumption breaks. real_grid_region.py +
-                                   fit_real_topology.py do the same for the REAL grid topology
-                                   (spring_mass_parity/processing_model_jax.py) instead of a
-                                   1D chain — the actual end use case: given a real recording
-                                   plus its driving trajectory, recover a spring-mass model
-                                   that reproduces it. stability_analysis.py checks
-                                   a fitted system's pole margins / resonant loudness /
-                                   Floquet stability; render_and_analyze.py exports wav +
-                                   mel-spectrogram comparisons. Separate from
-                                   spring_mass_parity/ — this track fits a differentiable
-                                   model to audio, it doesn't reimplement SonoBox's engine.
+        models/                      Sonification models behind a shared forward/train interface
+                                   — see "Models & training" below.
+            ports.py                 SonificationModel / TrainableSonificationModel Protocols, AudioSignal.
+            sonobox_model.py          SonoboxModel — forward-only, replays a precomputed
+                                   excitation schedule through a live SonoBox subprocess over OSC.
+            diff_spring_mass_model.py DiffSpringMassModel — trainable, wraps diff_spring_mass/'s
+                                   real-topology simulator + fitting loop.
+        data/                         Training data behind a shared DataSource interface — see
+                                   "Models & training" below.
+            ports.py                 TrainingExample, DataSource Protocol.
+            filesystem_source.py      FilesystemDataSource — precomputed (excitation, target)
+                                   pairs already lying around on disk.
+            live_model_source.py      LiveModelDataSource — generates its target by running any
+                                   SonificationModel forward right now (e.g. SonoboxModel as
+                                   ground truth for DiffSpringMassModel training).
+        diff_spring_mass/            Differentiable spring-mass modeling: SonoBox's mass-spring
+                                   physics, reimplemented so it can be simulated forward AND fit
+                                   backward (unlike SonoBox itself, forward-only). Forward half —
+                                   the verified simulator:
+                                     processing_model.py       numpy CORDIS-ANIMA reimplementation,
+                                                               built directly from processing_sonobox/
+                                                               + the miPhysics library source, not
+                                                               from the JSON schema alone — the
+                                                               ground-truth reference other engines
+                                                               are checked against.
+                                     processing_model_jax.py   differentiable JAX port (checkpointed
+                                                               jax.lax.scan), verified to match
+                                                               processing_model.py to ~1e-11 — what a
+                                                               training loop backprops through.
+                                     real_config.py            reconstructs a REAL session's actual
+                                                               per-node/per-spring material values and
+                                                               excitation (not the uniform boot-time
+                                                               default) from an OCT sequence folder, by
+                                                               calling the same sonify_core functions a
+                                                               live session calls.
+                                     parity_and_timing.py      numpy benchmark/demo runner.
+                                   Inverse half — fitting a model to a target recording:
+                                     explicit_system.py, jax_modal_fit.py (preferred),
+                                                          modal_synthesis_fit.py (PyTorch),
+                                                          siren_pinn_fit.py (SIREN-PINN, for cases
+                                                          the modal/linear assumption breaks) — all
+                                                          for a 1D toy chain with a KNOWN/trusted
+                                                          material-region layout.
+                                     real_grid_region.py + fit_real_topology.py do the same for the
+                                                          REAL grid topology (via
+                                                          processing_model_jax.py, so this half is
+                                                          built directly on the forward half) instead
+                                                          of the 1D chain — the actual end use case:
+                                                          given a real recording plus its driving
+                                                          trajectory, recover a spring-mass model that
+                                                          reproduces it. See
+                                                          models/diff_spring_mass_model.py for the
+                                                          TrainableSonificationModel wrapper around
+                                                          this pair.
+                                     stability_analysis.py, render_and_analyze.py — checks a fitted
+                                                          system's pole margins/resonant loudness/
+                                                          Floquet stability, and exports wav +
+                                                          mel-spectrogram comparisons.
     test/                       pytest suite for the modules above — see "Tests" below.
     scripts/
         simulator_script.sh         Launches/mutes the exported SonoBox binary — see
@@ -147,12 +192,119 @@ processing_sonobox/            SonoBox itself (Processing/Java source + exported
 bench/                         ForwardPassBenchmark.java — standalone forward-pass throughput
                                benchmark for the real Java engine (SonoBox.jar/miPhysics.jar,
                                no Processing/OSC/audio layer), for comparison against
-                               spring_mass_parity's numpy/JAX engines. Deliberately NOT inside
+                               diff_spring_mass's numpy/JAX engines. Deliberately NOT inside
                                processing_sonobox/ (Processing auto-scans .java files in a
                                sketch folder as sketch tabs). Run via bench/run_bench.sh.
 weights/                       Gitignored model weights, one subfolder per model
                                (e.g. weights/BScanSeg/segmentation.onnx).
 ```
+
+## Adapters & dependency injection
+
+`pipeline/` code (BaseIOCTSonification's excitation callbacks, the per-frame
+loop) never imports OSC or onnxruntime directly. It depends only on two
+Protocols in [sonify_core/src/transport/ports.py](./sonify_core/src/transport/ports.py):
+
+- **`SoundEngineTransport`** — everything the pipeline sends to a sound
+  engine (`set_sonification_params`, `sonify_ascan`, `sonify_ilm_rpe`,
+  `start_recording`/`stop_recording`, ...). `transport.osc_transport.OSCTransport`
+  is the only implementation today (talks to SonoBox over OSC), and
+  `transport.null_transport.NullTransport` is a no-op default — constructing
+  a `BaseIOCTSonification` session never has an OSC/SonoBox side effect
+  unless a real transport is explicitly injected.
+- **`SegmentationBackend`** — turns a B-scan image into a segmentation mask.
+  `transport.onnx_segmentation.OnnxSegmentationBackend` is the only
+  implementation today; it loads its ONNX model once, at construction (not
+  as an import-time side effect the way the old `segmentation.inference`
+  module used to).
+
+[ioct_sonification.py](./sonify_core/ioct_sonification.py)'s `run_sonification` constructs the default
+`OSCTransport`/`OnnxSegmentationBackend` and injects them into the session —
+that's the one place a concrete adapter gets chosen:
+
+```python
+run_sonification(folder, transport=OSCTransport(ip, port), segmentation_backend=OnnxSegmentationBackend())
+```
+
+To swap in a different segmentation model, write a class implementing
+`SegmentationBackend` and pass an instance of it in — nothing in `pipeline/`
+needs to change. See `test/fakes.py`'s `RecordingTransport`/
+`FakeSegmentationBackend` for the pattern (also used to keep tests
+adapter-agnostic — see "Tests" below).
+
+This is the mechanism `transport.osc_transport.OSCTransport` itself is built
+on — but it's specifically about *how excitation reaches SonoBox*
+(OSC messages), not about trying a different sound-generation approach
+altogether (SonoBox's physics vs. a differentiable model vs. some future
+model). That's a different, broader kind of swap — see "Models & training"
+below.
+
+## Models & training
+
+The data (OCT sequences, and whatever a SonoBox/diff_spring_mass run
+produces from them) stays the same; what should be easy to swap is *which
+model* turns excitation into sound, and *where its training target comes
+from*. Two Protocols in `sonify_core/src/models/` and `sonify_core/src/data/`
+cover that:
+
+- **`models.ports.SonificationModel`** — forward-only: `forward(excitation) -> AudioSignal`.
+  Every approach in this repo implements it:
+  - `models.sonobox_model.SonoboxModel` replays a precomputed excitation
+    schedule through a live SonoBox subprocess over OSC (via a
+    `SoundEngineTransport`) and returns what it recorded. Forward-only,
+    like SonoBox itself — no gradient to give back.
+  - `models.diff_spring_mass_model.DiffSpringMassModel` wraps
+    `diff_spring_mass/`'s real-topology differentiable simulator.
+- **`models.ports.TrainableSonificationModel`** — extends `SonificationModel`
+  with `loss(excitation, target)`, `fit_step(excitation, target)`, and
+  `parameters()`. Only differentiable models satisfy it —
+  `DiffSpringMassModel` does; `SonoboxModel` deliberately doesn't, matching
+  the fact that SonoBox itself only ever implements the forward path.
+- **`data.ports.DataSource`** — `list_ids()` / `get(example_id) -> TrainingExample`
+  (an excitation + target `AudioSignal` pair), agnostic to where an
+  example's target comes from:
+  - `data.filesystem_source.FilesystemDataSource` — precomputed
+    `(excitation, target)` pairs already lying around on disk.
+  - `data.live_model_source.LiveModelDataSource` — generates the target by
+    calling *any* `SonificationModel.forward()` right now (e.g. a
+    `SonoboxModel`, as the ground-truth target `DiffSpringMassModel` trains
+    against — the "given a real recording plus its driving trajectory,
+    recover a spring-mass model that reproduces it" use case
+    `diff_spring_mass/real_config.py` describes).
+  - A remote/object-store `DataSource` (for training on a GPU cluster
+    separate from wherever SonoBox itself runs — SonoBox is a Processing/Java
+    GUI app, unlikely to run well headless on a training cluster) is a
+    natural third implementation; nothing else needs to change to add one,
+    since a training loop only ever depends on `DataSource`, never on how a
+    given implementation gets its bytes.
+
+Composing them — fitting a `DiffSpringMassModel` against a live SonoBox pass:
+
+```python
+sonobox = SonoboxModel(OSCTransport(ip, port), simulator_path=DEFAULT_SIMULATOR_PATH)
+source = LiveModelDataSource(sonobox, excitation_by_id={"injection_000": excitation})
+
+model = DiffSpringMassModel(real_sys, node_class, spring_class)
+example = source.get("injection_000")
+loss = model.fit_step(example.excitation, example.target)
+```
+
+### Naming conventions
+
+New models and data sources are expected to follow the pattern the two
+existing ones already set, so both are easy to find and nothing needs
+special-casing to plug in:
+
+| Thing | Lives at | Named | Implements |
+|---|---|---|---|
+| A model's own algorithm (if it needs one — SonoBox doesn't, it's just an OSC replay) | `src/<snake_case_name>/` (e.g. `diff_spring_mass/`) | package docstring states forward-only vs. forward+inverse | — |
+| A model's `SonificationModel` wrapper | `src/models/<snake_case_name>_model.py` | class `<PascalCaseName>Model` (e.g. `DiffSpringMassModel`, `SonoboxModel`) | `models.ports.SonificationModel`, plus `TrainableSonificationModel` only if it's differentiable |
+| A data source | `src/data/<snake_case_name>_source.py` | class `<PascalCaseName>DataSource` (e.g. `FilesystemDataSource`, `LiveModelDataSource`) | `data.ports.DataSource` |
+| Either one's tests | `test/test_<snake_case_name>_model.py` / `test/test_<snake_case_name>_source.py` | — | a Protocol-conformance test (`isinstance(x, SonificationModel)`/`DataSource`) plus behavior tests, following `test_diff_spring_mass_model.py`/`test_sonobox_model.py`/`test_data_sources.py` |
+
+Use the `sonification-scaffold` skill (`.claude/skills/sonification-scaffold/`)
+to generate this scaffolding — placeholder implementation, wrapper class,
+and test file — for a new model or data source.
 
 ## Running the sonification
 
@@ -223,11 +375,22 @@ pytest
 ```
 
 Covers the deterministic, I/O-light logic: proximity/loudness/rate math
-(psychoacoustics.proximity_cues — the module every proximity-driven mode
-shares), cue synthesis, the SonoBox subprocess lifecycle helpers, live-state
-thread safety, boundary-line extraction, and the entry point's argument
-handling / batch dispatch / early-exit paths. It does not exercise a live
-SonoBox process or real OCT data — see "Running the sonification" above for that.
+(event_sonification.proximity_cues — the module every proximity-driven mode
+shares), cue synthesis, live-state thread safety, boundary-line extraction,
+and the entry point's argument handling / batch dispatch / early-exit paths.
+It does not exercise a live SonoBox process or real OCT data — see "Running
+the sonification" above for that.
+
+Most of pipeline/'s own tests (`test_pipeline_transport.py`) are
+adapter-agnostic: they exercise `BaseIOCTSonification`'s excitation
+callbacks against `test/fakes.py`'s `RecordingTransport` — a
+`SoundEngineTransport` that records calls instead of sending OSC — and
+assert on *what* the pipeline told the transport to do, not on how a
+specific adapter sends it. Only `test_osc_transport.py` and
+`test_osc_raw_client.py` are OSC-specific (they check `OSCTransport`/
+`OSC_Transmitt_Process` produce the right OSC address and args) — that's the
+one place OSC as a wire format is actually under test, matching the
+adapter/port split described in "Adapters & dependency injection" above.
 
 ## Main Contributors
 

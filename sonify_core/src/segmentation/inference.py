@@ -1,18 +1,18 @@
-"""Live B-scan segmentation via the ONNX model in weights/BScanSeg/, used as a fallback when a sequence has no precomputed segmentation masks."""
+"""
+Pure B-scan segmentation logic (preprocessing, ONNX inference, remapping).
+Stateless — takes an onnxruntime InferenceSession + its input name as
+arguments rather than owning one, so importing this module never loads a
+model. See transport.onnx_segmentation.OnnxSegmentationBackend for the
+SegmentationBackend adapter that owns the session (loaded once, at
+construction) and is what pipeline code should actually depend on.
+"""
 from pathlib import Path
 
-import onnxruntime as ort
 import numpy as np
 import cv2
 import time
 
 ONNX_PATH = Path(__file__).parents[3] / "weights/BScanSeg/segmentation.onnx"
-session = ort.InferenceSession(
-    ONNX_PATH,
-    providers=["CoreMLExecutionProvider", "CPUExecutionProvider"]
-
-                               )
-input_name = session.get_inputs()[0].name
 
 color_map = np.array([
     [0, 0, 0],        
@@ -43,14 +43,14 @@ def get_probabilities(bscan_tensor, onnx_session, input_name):
     return probs
 
 
-def segment_bscan(img, threshold=0.5):
+def segment_bscan(img, onnx_session, input_name, threshold=0.5):
     """
     Segment a preprocessed B-scan tensor: threshold per-pixel class
     probabilities, then take the argmax class per pixel. Returns
     (segmentation, global_confidence), where global_confidence is the mean
     of each pixel's max class probability.
     """
-    probs = get_probabilities(img, session, input_name)
+    probs = get_probabilities(img, onnx_session, input_name)
     global_confidence = np.mean(np.max(probs, axis=0))
     thresh_mask = np.zeros_like(probs)
     thresh_mask[probs > threshold] = 1
@@ -58,10 +58,10 @@ def segment_bscan(img, threshold=0.5):
     segmentation = np.argmax(probs, 0)
     return segmentation, global_confidence
 
-def preprocess_and_segment_bscan(path, threshold=0.9):
+def preprocess_and_segment_bscan(path, onnx_session, input_name, threshold=0.9):
     """Load, segment, and resize a B-scan back to its original resolution, remapping to this pipeline's class ids. Returns (segmentation, global_confidence)."""
     input_tensor, orig_shape = read_bscan_image_as_tensor(path)
-    segmentation, global_confidence = segment_bscan(input_tensor, threshold)
+    segmentation, global_confidence = segment_bscan(input_tensor, onnx_session, input_name, threshold)
     segmentation = cv2.resize(segmentation.astype(np.uint8), (orig_shape[1], orig_shape[0]), interpolation=cv2.INTER_NEAREST)
     segmentation = remap_segments(segmentation)
     return segmentation, global_confidence

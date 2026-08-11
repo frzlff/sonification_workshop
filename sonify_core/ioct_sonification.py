@@ -3,7 +3,7 @@ Physics-based iOCT sonification entry point.
 
 Drives SonoBox (the Processing physical-model sound engine) frame-by-frame
 through an OCT B-scan sequence, and renders every sonification mode in
-psychoacoustics.transition_cues.ALL_SONIFICATION_MODES from that run — see
+event_sonification.transition_cues.ALL_SONIFICATION_MODES from that run — see
 the top-level README.md for what each mode does. Runs headlessly by default use
 (``--headless``) with no manual interaction, so this doubles as an unattended
 ground-truth generator: point it at a folder of sequences (``--folder_mode
@@ -12,13 +12,21 @@ tuples for every one of them.
 
 This script is intentionally just orchestration — session setup, the frame
 loop, and mode synthesis all live in src/pipeline/, src/utils/, and
-src/psychoacoustics/; see those modules for the actual mechanics:
+src/event_sonification/; see those modules for the actual mechanics:
 
-    pipeline.base      — BaseIOCTSonification / VariableRateIOCTSonifier:
+    pipeline.base       — BaseIOCTSonification / VariableRateIOCTSonifier:
                           tracking, segmentation, sound-model setup, the
                           SonoBox subprocess, dual-rate excitation timers.
     pipeline.loop       — the per-frame loop (run_frame_loop).
-    psychoacoustics.*   — every sonification mode's synthesis.
+    event_sonification.* — every sonification mode's synthesis.
+    transport.*         — the sound-engine (OSC) and segmentation-model
+                          adapters this entry point constructs and injects
+                          into the session below (run_sonification's
+                          `transport`/`segmentation_backend` params); swap in
+                          a different transport.ports.SoundEngineTransport /
+                          SegmentationBackend implementation there to point
+                          the pipeline at a different engine or model without
+                          touching pipeline/ at all.
     utils.sim_viz       — run-folder/config persistence, video muxing.
     utils.processing_utils — SonoBox subprocess lifecycle helpers.
 """
@@ -35,8 +43,8 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 from pipeline.base import VariableRateIOCTSonifier
 from pipeline.loop import run_frame_loop
-from osc_communication.sonification_main import set_sonification_params, send_debug_message
-from segmentation.inference import preprocess_and_segment_bscan
+from transport.osc_transport import OSCTransport
+from transport.onnx_segmentation import OnnxSegmentationBackend
 from tracking.needle_tracker import NeedleTracker
 from utils.util import get_needle_tip_pos_from_seg
 from utils.sim_viz import (
@@ -46,7 +54,7 @@ from utils.sim_viz import (
     write_synced_video,
 )
 from utils.processing_utils import finalize_simulator_and_recording, wait_for_process_group_exit
-from psychoacoustics.cue_pipeline import synthesize_all_sonification_modes
+from event_sonification.cue_pipeline import synthesize_all_sonification_modes
 
 DEFAULT_SIMULATOR_PATH = str(Path(__file__).parent / "scripts" / "simulator_script.sh")
 RUNS_BASE_PATH = str(REPO_ROOT / "runs")
@@ -89,6 +97,8 @@ def run_sonification(
         use_huber_regressor=True,  # Use Huber regressor instead of polyfit for robust fitting
         max_needle_position_jump=100.0,  # Maximum allowed needle position jump in pixels to prevent artifacts
         headless=False,  # Skip all GUI windows; SonoBox is started/stopped automatically either way
+        transport=None,  # transport.ports.SoundEngineTransport; defaults to transport.osc_transport.OSCTransport
+        segmentation_backend=None,  # transport.ports.SegmentationBackend; defaults to transport.onnx_segmentation.OnnxSegmentationBackend
         _proximity_rate_pass=False,  # internal: True when this call IS the sonobox_proximity_rate distance-driven sub-pass
     ):
     """
@@ -99,7 +109,7 @@ def run_sonification(
     the second one — see `_proximity_rate_pass`): one at the fixed
     `sonification_rate`, and one whose excitation rate instead tracks live
     distance to the ILM/RPE (the "sonobox_proximity_rate" mode) — see
-    psychoacoustics.cue_pipeline.synthesize_all_sonification_modes.
+    event_sonification.cue_pipeline.synthesize_all_sonification_modes.
 
     Args:
         folder: path to a directory of B-scan frame images (optionally with
@@ -131,6 +141,14 @@ def run_sonification(
             to suppress tracking-noise artifacts.
         headless: skip every OpenCV GUI window and pace frames with a plain
             sleep instead of cv2.waitKey — use for unattended/batch runs.
+        transport: transport.ports.SoundEngineTransport to send SonoBox
+            excitation/config to. Defaults to a fresh OSCTransport talking to
+            127.0.0.1:12001 — inject a different implementation (e.g. one
+            wrapping diff_spring_mass's differentiable engine) to sonify
+            through a different sound engine without touching pipeline/.
+        segmentation_backend: transport.ports.SegmentationBackend used as the
+            fallback wherever a frame has no precomputed segmentation mask.
+            Defaults to a fresh OnnxSegmentationBackend (weights/BScanSeg/).
         _proximity_rate_pass: internal only; do not set directly. True marks
             this call as the second, distance-driven sub-pass, which skips
             mode synthesis (the outer call handles that).
@@ -142,8 +160,14 @@ def run_sonification(
         rendered sonification mode's own audio/video), or None if `folder`
         contained no usable frames.
     """
-    # Snapshot of every argument as passed, used verbatim to launch the
-    # sonobox_proximity_rate sub-pass later (only headless/_proximity_rate_pass differ).
+    transport = transport or OSCTransport(ip="127.0.0.1", port=12001)
+    segmentation_backend = segmentation_backend or OnnxSegmentationBackend()
+
+    # Snapshot of every argument as passed (transport/segmentation_backend
+    # already resolved above), used verbatim to launch the
+    # sonobox_proximity_rate sub-pass later — reusing the same transport and
+    # segmentation_backend instances rather than constructing fresh ones
+    # (only headless/_proximity_rate_pass differ between the two passes).
     call_kwargs = dict(locals())
     call_kwargs.pop("folder")
 
@@ -172,13 +196,14 @@ def run_sonification(
         use_confidence_weights=use_confidence_weights,
         target_resolution=target_resolution,
         max_needle_position_jump=max_needle_position_jump,
+        transport=transport,
     )
     print(f"🎵 Sonification rate set to {sonification_rate}Hz, ILM/RPE rate set to {ilm_rpe_rate}Hz")
 
     initial_data = session.prepare_offline_initial_data(
         folder,
         add_margin_to_roi,
-        fallback_loader=lambda frame_path, _: preprocess_and_segment_bscan(frame_path),
+        fallback_loader=lambda frame_path, _: segmentation_backend.segment(frame_path),
     )
     if initial_data is None:
         print(f"No frames found in folder {folder}. Skipping...")
@@ -216,11 +241,11 @@ def run_sonification(
     print("Starting Sonification." if headless else "Starting Sonification. Close the visualization window to end.")
     session.show_startup_preview(model_setup.frame_roi, wait_ms=5000, headless=headless)
 
-    set_sonification_params(
+    transport.set_sonification_params(
         model_setup.sound_model_config, model_setup.masses, model_setup.stiffnesses, model_setup.damping,
         model_setup.patch_centers_class.reshape((num_nodes_y, num_nodes_x)),
     )
-    send_debug_message("Sonification parameters set.")
+    transport.send_debug_message("Sonification parameters set.")
 
     print("Beginning Sonification Loop")
     sonification_start_time = time.time()
@@ -248,6 +273,7 @@ def run_sonification(
         jitter_max_hz=JITTER_MAX_HZ,
         headless=headless,
         recording_path=RECORDING_STAGING_PATH,
+        segmentation_backend=segmentation_backend,
     )
 
     session.stop_sonification_timer()

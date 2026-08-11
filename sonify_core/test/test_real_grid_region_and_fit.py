@@ -1,5 +1,5 @@
 """
-Unit tests for spring_mass_synthesis.real_grid_region (per-tissue-class
+Unit tests for diff_spring_mass.real_grid_region (per-tissue-class
 trainable region field for the real grid topology) and fit_real_topology
 (the training loop). Synthetic/explicit configs only -- no real image data
 or real recordings, per project convention; the real-data validation
@@ -13,9 +13,9 @@ jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 pytest.importorskip("optax")
 
-from spring_mass_parity.processing_model import build_system
-from spring_mass_synthesis.real_grid_region import init_region_params, region_fields
-from spring_mass_synthesis.fit_real_topology import (
+from diff_spring_mass.processing_model import build_system
+from diff_spring_mass.real_grid_region import init_region_params, region_fields
+from diff_spring_mass.fit_real_topology import (
     system_to_static_kwargs, render, mr_stft_loss, fit,
 )
 

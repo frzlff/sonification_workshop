@@ -46,9 +46,9 @@ from tracking.mapping import map_physical_params
 from settings_sonify import RANGE_PARAMS_ALL
 from segmentation.segment_bscan import extrapolate_retina, thicken_rpe_down
 from pipeline.init import add_ILM_RPE_drivers, sound_model_config_init
-from osc_communication.sonification_main import sonify_ascan, sonify_ILM_RPE
+from transport.null_transport import NullTransport
 from pipeline.state import LiveSonificationState
-from psychoacoustics.proximity_cues import map_rpe_relative_pulse_rate
+from event_sonification.proximity_cues import map_rpe_relative_pulse_rate
 from utils.util import (
     adjust_roi,
     compute_and_rotate_patch_centers,
@@ -206,6 +206,7 @@ class BaseIOCTSonification:
         max_needle_position_jump=100.0,
         sonification_rate: float = 25.0,
         ilm_rpe_rate: float = 12.0,
+        transport=None,
     ):
         """
         Args:
@@ -226,7 +227,14 @@ class BaseIOCTSonification:
             max_needle_position_jump: pixel cap on per-frame needle-tracking jumps.
             sonification_rate: Hz, default A-scan excitation rate.
             ilm_rpe_rate: Hz, ILM/RPE boundary excitation rate.
+            transport: transport.ports.SoundEngineTransport implementation the
+                excitation callbacks send to (see a_scan_callback/ilm_rpe_callback).
+                Defaults to transport.null_transport.NullTransport, so
+                constructing a session never has an OSC/SonoBox side effect
+                unless a real transport (e.g. transport.osc_transport.OSCTransport)
+                is explicitly injected — see ioct_sonification.run_sonification.
         """
+        self.transport = transport if transport is not None else NullTransport()
         self.num_nodes_x = num_nodes_x
         self.num_nodes_y = num_nodes_y
         self.extend_roi_to_needle_tip = extend_roi_to_needle_tip
@@ -1319,7 +1327,7 @@ class BaseIOCTSonification:
         if not ready or node_magnitudes is None:
             return
         try:
-            sonify_ascan(forces=node_magnitudes, separate_f_components=self.sep_f_components)
+            self.transport.sonify_ascan(forces=node_magnitudes, separate_f_components=self.sep_f_components)
         except Exception as exc:
             self.log_error(f"A-scan callback error: {exc}")
 
@@ -1352,7 +1360,7 @@ class BaseIOCTSonification:
                         sonification_rate=self.sonification_rate,
                         ramp_duration=self._f_ilm_ramp_duration,
                     )
-                    sonify_ILM_RPE(f_ilm=f_ilm * ramp * self._ilm_rpe_gain, f_rpe=0)
+                    self.transport.sonify_ilm_rpe(f_ilm=f_ilm * ramp * self._ilm_rpe_gain, f_rpe=0)
             else:
                 self._f_ilm_is_active, self._f_ilm_ramp_counter = self.update_ramp_state(
                     self._f_ilm_is_active, self._f_ilm_ramp_counter, False,

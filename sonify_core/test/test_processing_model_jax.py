@@ -12,10 +12,10 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
-from spring_mass_parity.processing_model import (
+from diff_spring_mass.processing_model import (
     System, build_system, simulate, impulse_train,
 )
-from spring_mass_parity.processing_model_jax import simulate_jax, events_to_dense_excitation
+from diff_spring_mass.processing_model_jax import simulate_jax, events_to_dense_excitation
 
 
 def _demo_config(dx=6, dy=6, dz=1, interaction_type="SECOND", friction=0.08):
@@ -42,7 +42,7 @@ def _dense_impulse_train(drivers, n_steps, f_e_steps, amp, width=1):
 
 def test_matches_numpy_engine_on_hand_derived_case():
     # Same 2-node, no-springs, constant-force case as
-    # test_spring_mass_parity.test_recursion_and_observer_readout_match_hand_derivation.
+    # test_diff_spring_mass.test_recursion_and_observer_readout_match_hand_derivation.
     sys = System(
         dims=(1, 1, 2), spacing=1.0,
         pos0=np.zeros((2, 3)), inv_mass=np.array([0.5, 0.5]),

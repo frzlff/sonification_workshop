@@ -1,5 +1,5 @@
 """
-Tests for psychoacoustics.proximity_cues — the shared distance-to-ILM/RPE math
+Tests for event_sonification.proximity_cues — the shared distance-to-ILM/RPE math
 behind proximity_beep, proximity_beep_tissue_pitch, and sonobox_proximity_rate.
 This is pure numeric logic with no I/O, so it's fully deterministic and cheap
 to test exhaustively; it's also the module most likely to silently regress
@@ -8,7 +8,7 @@ to test exhaustively; it's also the module most likely to silently regress
 import numpy as np
 import pytest
 
-from psychoacoustics.proximity_cues import (
+from event_sonification.proximity_cues import (
     ILM,
     RETINA,
     RPE,

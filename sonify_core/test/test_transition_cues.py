@@ -1,5 +1,5 @@
 """
-Tests for psychoacoustics.transition_cues — sonification-mode synthesis.
+Tests for event_sonification.transition_cues — sonification-mode synthesis.
 Uses only synthetic audio/traces (no SonoBox, no real OCT data), so these run
 fast and deterministically anywhere.
 """
@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import scipy.io.wavfile as wavfile
 
-from psychoacoustics.transition_cues import (
+from event_sonification.transition_cues import (
     ALL_SONIFICATION_MODES,
     PROXIMITY_BEEP_MODES,
     SONOBOX_MODES,

@@ -1,8 +1,8 @@
-"""Tests for psychoacoustics.generate_cue — low-level tone/envelope building blocks."""
+"""Tests for event_sonification.generate_cue — low-level tone/envelope building blocks."""
 import numpy as np
 import pytest
 
-from psychoacoustics.generate_cue import (
+from event_sonification.generate_cue import (
     apply_proximity,
     erb_to_hz,
     generate_event,

@@ -4,7 +4,7 @@ pipeline: advances through B-scan frames, runs tracking/segmentation, feeds
 SonoBox via the session's live state, and collects everything a run needs
 for sonification-mode synthesis afterward (class-transition log, continuous
 ILM/RPE distance trace, buffered video frames) — see
-psychoacoustics.cue_pipeline.synthesize_all_sonification_modes.
+event_sonification.cue_pipeline.synthesize_all_sonification_modes.
 """
 from __future__ import annotations
 
@@ -16,9 +16,7 @@ from typing import List
 import cv2
 import numpy as np
 
-from osc_communication.sonification_main import start_recording, stop_recording, transmitter
-from psychoacoustics.proximity_cues import classify_region, signed_distances_to_boundaries
-from segmentation.inference import preprocess_and_segment_bscan
+from event_sonification.proximity_cues import classify_region, signed_distances_to_boundaries
 from utils.util import handle_video_controls
 
 # Matches the ~11fps pacing handle_video_controls' cv2.waitKey(90) gives the
@@ -66,6 +64,7 @@ def run_frame_loop(
     jitter_max_hz: float,
     headless: bool,
     recording_path: str,
+    segmentation_backend,
 ) -> FrameLoopOutcome:
     """
     Run every frame in `frame_files` through tracking/segmentation and the
@@ -76,6 +75,9 @@ def run_frame_loop(
     Args:
         session: a pipeline.base.VariableRateIOCTSonifier already past
             initial geometry/sound-model setup (see ioct_sonification.run_sonification).
+            Frames are sent to SonoBox via session.transport (a
+            transport.ports.SoundEngineTransport) — this function never talks
+            to OSC/SonoBox directly.
         folder: the OCT sequence directory being processed.
         frame_files, seg_files_path, seg_files: from
             BaseIOCTSonification.prepare_offline_initial_data's InitialData.
@@ -89,6 +91,9 @@ def run_frame_loop(
             time.sleep instead of cv2.waitKey (see HEADLESS_FRAME_PERIOD_S).
         recording_path: absolute path SonoBox should write its live WAV
             recording to (sent over OSC on /record/start).
+        segmentation_backend: transport.ports.SegmentationBackend used as the
+            fallback when a frame has no precomputed segmentation mask (see
+            remap_with_segmentation/dynamic_segs).
 
     Returns:
         FrameLoopOutcome collecting the class-change log, distance trace, and
@@ -116,7 +121,7 @@ def run_frame_loop(
             seg_file = os.path.join(seg_files_path, seg_files[index]) if index < len(seg_files) else None
             seg_img_current, global_confidence = session.load_runtime_segmentation(
                 seg_file,
-                fallback_loader=lambda: preprocess_and_segment_bscan(frame_file),
+                fallback_loader=lambda: segmentation_backend.segment(frame_file),
                 cls_to_use=(4 if separate_ilm else 2),
             )
 
@@ -157,7 +162,7 @@ def run_frame_loop(
         if use_confidence_weights:
             c_min = 0.5
             u = np.clip((c_min - global_confidence) / c_min, 0.0, 1.0)
-            transmitter.oscTransmittProc_SetJitter(u**2 * jitter_max_hz, 0.1 + u * 0.8, 0.2 + u * 0.3)
+            session.transport.set_jitter(u**2 * jitter_max_hz, 0.1 + u * 0.8, 0.2 + u * 0.3)
 
         smoothed_f_ilm, smoothed_f_rpe = session.smooth_force_values(result.f_ilm, result.f_rpe, alpha=0.2)
         session.live_state.update(
@@ -185,10 +190,10 @@ def run_frame_loop(
                 frame,
                 video_start_time,
                 audio_started=audio_started,
-                start_audio_callback=lambda: start_recording(recording_path),
+                start_audio_callback=lambda: session.transport.start_recording(recording_path),
             )
         elif not audio_started:
-            start_recording(recording_path)
+            session.transport.start_recording(recording_path)
             audio_started = True
 
         if headless:
@@ -206,6 +211,6 @@ def run_frame_loop(
     if not headless:
         cv2.destroyAllWindows()
     if audio_started:
-        stop_recording()
+        session.transport.stop_recording()
 
     return outcome
