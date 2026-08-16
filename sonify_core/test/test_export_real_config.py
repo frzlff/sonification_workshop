@@ -1,23 +1,28 @@
 """
-Unit tests for diff_spring_mass.real_config's pure, data-independent
+Unit tests for scripts/export_real_config.py's pure, data-independent
 logic: `_spring_params`, which mirrors OSCTransport.set_sonification_params's
 per-node mass / per-spring stiffness+damping combination rule
-(transport/osc_transport.py) without sending any OSC.
+(transport/osc_transport.py) without sending any OSC, and `grid_dims`.
+
+This is the half of the export that can be checked as a pure function of
+array inputs, and the half most worth checking: the combination rule here
+and the one in osc_transport.py have to stay identical, or a model fitted
+against the exported values reproduces something SonoBox never played.
 
 `extract_real_system`/`extract_excitation` themselves are NOT unit-tested
 here -- they inherently require a real OCT sequence folder (they wrap
 VariableRateIOCTSonifier's real segmentation/tracking pipeline via
 _setup_session, not a pure function of array inputs), so there's no
 synthetic fixture that exercises them meaningfully. They're validated by
-manually running them against real injection_000 data and comparing the
-result to that session's real recording.wav (mel-spectrogram + RMS) --
-see the plan/session notes, not the automated test suite, per your
-"no real-data integration tests" preference.
+running them against real injection_000 data and comparing the result to
+that session's real recording.wav (mel-spectrogram + RMS) -- see the
+session notes, not the automated test suite, per the "no real-data
+integration tests" preference.
 """
 import numpy as np
 import pytest
 
-from diff_spring_mass.real_config import _spring_params
+from export_real_config import _spring_params, grid_dims
 
 
 def _fixture():
@@ -95,3 +100,11 @@ def test_remove_diags_false_keeps_diagonal_springs_everywhere():
     k, c = _spring_kc(pairs, K, C, a, b)
     assert k != 0.0
 
+
+
+def test_grid_dims_uses_num_nodes_per_layer_not_dy():
+    """SonoBox derives dimY from sum(numNodesPerLayer) (ModelUtils.pde:183,202)
+    and ignores geometry.dy, so the export has to index by the same one."""
+    config = {"geometry": {"dx": 5, "dy": 999, "numNodesPerLayer": [20, 40]}}
+
+    assert grid_dims(config) == (5, 60)

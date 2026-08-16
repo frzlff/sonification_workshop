@@ -5,11 +5,11 @@ against a specific sound engine or segmentation model.
 SoundEngineTransport is the surface pipeline.base/pipeline.loop/
 ioct_sonification.py actually call — mirrors the OSC messages SonoBox's
 ocs.pde understands, but says nothing about OSC itself, so a different
-sound engine (e.g. the differentiable JAX physics engine in
-diff_spring_mass/) could implement it directly instead of going through
+sound engine (e.g. the differentiable JAX physics engine in the
+diff_spring_mass repo) could implement it directly instead of going through
 SonoBox at all. osc_transport.OSCTransport is the only implementation
 today; null_transport.NullTransport is a no-op default for sessions that
-never need to send anything (e.g. diff_spring_mass.real_config's offline
+never need to send anything (e.g. scripts/export_real_config.py's offline
 reconstruction).
 
 SegmentationBackend abstracts "turn a B-scan image into a segmentation

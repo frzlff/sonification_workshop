@@ -144,8 +144,9 @@ def run_sonification(
         transport: transport.ports.SoundEngineTransport to send SonoBox
             excitation/config to. Defaults to a fresh OSCTransport talking to
             127.0.0.1:12001 — inject a different implementation (e.g. one
-            wrapping diff_spring_mass's differentiable engine) to sonify
-            through a different sound engine without touching pipeline/.
+            wrapping the differentiable engine in the diff_spring_mass repo)
+            to sonify through a different sound engine without touching
+            pipeline/.
         segmentation_backend: transport.ports.SegmentationBackend used as the
             fallback wherever a frame has no precomputed segmentation mask.
             Defaults to a fresh OnnxSegmentationBackend (weights/BScanSeg/).

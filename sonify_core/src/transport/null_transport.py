@@ -8,7 +8,7 @@ class NullTransport:
     transport, so constructing a session never has an OSC/SonoBox side
     effect unless the caller explicitly injects a real transport (see
     transport.osc_transport.OSCTransport) — e.g.
-    diff_spring_mass.real_config reconstructs a session's real config
+    scripts/export_real_config.py reconstructs a session's real config
     purely from its tracking/segmentation state and never starts the
     excitation timers that would call transport.* at all, so it never
     needs anything more than this.

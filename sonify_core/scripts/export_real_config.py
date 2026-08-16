@@ -1,13 +1,24 @@
 """
-real_config.py
-===============
-Reconstruct the real per-node mass / per-spring stiffness+damping / real
+export_real_config.py
+======================
+Export the real per-node mass / per-spring stiffness+damping / real
 excitation a live SonoBox session actually used for a given OCT sequence
 folder -- by calling the SAME deterministic sonify_core functions a real
 session calls, not by reimplementing tracking/segmentation/classification.
-Nothing about a session's real config or excitation gets persisted
-anywhere (see processing_model.py's module docstring for the boot-only
-static-JSON story) -- this is how to get it back.
+Nothing about a session's real config or excitation gets persisted anywhere
+by SonoBox itself; this is how to get it back.
+
+    python sonify_core/scripts/export_real_config.py \\
+        /path/to/injection_000 --out /path/to/injection_000_real_config
+
+The consumer is the separate `diff_spring_mass` repo, whose
+`real_config.load_real_config()` reads the artifact this writes and
+assembles it into a differentiable `System`. The split is deliberate: the
+reconstruction below mirrors `transport/osc_transport.py`'s
+`set_sonification_params` line for line, so the two have to live in the same
+repo or they drift apart unnoticed -- while everything downstream of it is
+pure numeric work with no use for opencv/onnxruntime/python-osc. What
+crosses the boundary is data, not code.
 
 Two mechanisms, both confirmed from source (transport/, pipeline/):
 
@@ -41,31 +52,59 @@ until the next frame's tick.
 
 **What's NOT replicated** (documented, not silently dropped): the ILM/RPE
 12Hz excitation path's ramp/smoothing state machine
-(`update_ramp_state`/`calculate_ramp_intensity`, base.py:1344-1358) and the
-background-thread spline-fit deformation term (`f_ilm`, base.py:1251-1291)
--- both feed the separate 2-driver ILM/RPE excitation, not the primary
-60-driver A-scan excitation this module reconstructs. The primary
-`sonobox_fixed_rate` recording (what real_config.py targets) is driven
-almost entirely by the A-scan path.
+(`update_ramp_state`/`calculate_ramp_intensity`) and the background-thread
+spline-fit deformation term (`f_ilm`) -- both feed the separate 2-driver
+ILM/RPE excitation, not the primary 60-driver A-scan excitation this
+reconstructs. The primary `sonobox_fixed_rate` recording (what this
+targets) is driven almost entirely by the A-scan path.
+
+**Artifact layout** -- an output directory holding `son_config.json` (the
+sound model config the session booted SonoBox with -- the topology source of
+truth) and `real_config.npz`:
+
+  node_mass                (dimX*dimY,)      per-node mass, flat index i*dimY + j
+  spring_pairs             (N, 2)            flat-index endpoint pairs
+  springs_K, springs_C     (N,)              per-spring, aligned with spring_pairs
+  node_class               (dimX*dimY,)      per-node tissue class
+  spring_class             (N,)              class of each spring's "from" endpoint
+  excitation_sample_index  (T,)              sample index of each excitation event
+  excitation_forces        (T, num_drivers)  force per driver row at that event
+  tick_period, sonification_rate, num_nodes_x, num_nodes_y   scalars
+
+Springs are keyed by endpoint pair rather than by position because the
+consumer enumerates springs in its own order and reindexes on load.
 
 Requires: numpy, plus sonify_core's segmentation/tracking stack (this
-module imports pipeline.base, unlike processing_model.py which is
-numpy-only).
+imports pipeline.base, and therefore opencv/onnxruntime/scikit-learn).
 """
+import argparse
+import json
 import os
+import sys
+from pathlib import Path
 
 import numpy as np
 
-from pipeline.base import VariableRateIOCTSonifier
-from transport.onnx_segmentation import OnnxSegmentationBackend
+SONIFY_CORE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SONIFY_CORE / "src"))
 
-from .processing_model import System, build_system, _valid, parse_mass_name
+from pipeline.base import VariableRateIOCTSonifier  # noqa: E402
+from transport.onnx_segmentation import OnnxSegmentationBackend  # noqa: E402
 
 # transport.osc_transport.OSCTransport.set_sonification_params's OFFSETS /
 # defaults, mirrored here since we compute the same arrays without sending
 # OSC at all.
 _SPRING_OFFSETS = [(1, 0), (0, 1), (1, 1)]
 _TARGET_CLASSES = (2, 3)
+
+# The interaction types whose in-plane (dimZ==1) spring set is exactly what
+# _SPRING_OFFSETS enumerates. FIRST's valid offsets are (1,0,0)/(0,1,0)
+# (a subset -- extra exported pairs are simply unused downstream); SECOND
+# adds (1,1,0), matching _SPRING_OFFSETS exactly. CHECKERED/DILATED2/
+# CLIQUE_2x2 generate springs at offsets set_sonification_params never
+# addresses, so exporting one of those would silently omit per-spring values.
+_SUPPORTED_INTERACTIONS = ("FIRST", "SECOND")
+
 _segmentation_backend = None
 
 
@@ -80,9 +119,8 @@ def _default_segmentation_backend():
 def _setup_session(sequence_folder, num_nodes_x=5, num_nodes_y=60, ranges="SETUP_SPLINES",
                     sonification_rate=25.0, ilm_rpe_rate=12.0):
     """Reuses VariableRateIOCTSonifier's own setup sequence (the same one
-    ioct_sonification.run_sonification calls, ioct_sonification.py:97-231)
-    to get real geometry/tracking state for `sequence_folder`, without
-    launching SonoBox or any OSC."""
+    ioct_sonification.run_sonification calls) to get real geometry/tracking
+    state for `sequence_folder`, without launching SonoBox or any OSC."""
     from tracking.needle_tracker import NeedleTracker
     from utils.util import get_needle_tip_pos_from_seg
 
@@ -108,7 +146,7 @@ def _setup_session(sequence_folder, num_nodes_x=5, num_nodes_y=60, ranges="SETUP
     model_setup = session.initialize_sound_model_setup(
         geometry, classification_mode="median", enforce_consistency=False, debug=False,
     )
-    # Matches ioct_sonification.py:203-208 exactly, including the
+    # Matches ioct_sonification.run_sonification exactly, including the
     # injection-sequence special case (segmentation-mode tracking, no LK).
     session.tracker = NeedleTracker(
         init_frame=initial_data.frame_0,
@@ -127,24 +165,24 @@ def _spring_params(masses, stiffnesses, damping, classes, dimX, dimY,
     OFFSETS, same combination rule), just collecting arrays instead of
     sending OSC. masses/stiffnesses/damping/classes are (H=num_nodes_y,
     W=num_nodes_x) -- H indexes the grid's j (row/y), W indexes i (col/x),
-    matching sonification_main.py's (i,j) convention there vs. this
-    module's (i=x, j=y) convention: node (i,j,0) here <-> array[j,i] there.
+    matching osc_transport's (i,j) convention there vs. the flat-index
+    (i=x, j=y) convention here: node (i,j,0) here <-> array[j,i] there.
     """
     H, W = masses.shape  # H=num_nodes_y, W=num_nodes_x
-    assert (W, H) == (dimX, dimY), f"grid mismatch: array is {H}x{W}, System is {dimX}x{dimY}"
+    assert (W, H) == (dimX, dimY), f"grid mismatch: array is {H}x{W}, config declares {dimX}x{dimY}"
 
     node_mass = np.empty(dimX * dimY)
     for j in range(H):      # j = y row
         for i in range(W):  # i = x col
             boundary = (j == 0 or j == H - 1 or i == 0 or i == W - 1)
             m = masses[j, i] * 4 + 1e-2 if boundary else masses[j, i] + 1e-2
-            node_mass[i * dimY + j] = m  # matches build_system's flat index i*dimY*dimZ + j*dimZ + k (dimZ=1)
+            node_mass[i * dimY + j] = m  # flat index i*dimY*dimZ + j*dimZ + k, dimZ=1
 
     pairs, K_list, C_list = [], [], []
     for j in range(H):
         for i in range(W):
             cid = classes[j, i]
-            for dj, di in _SPRING_OFFSETS:  # (di_row, di_col) in sonification_main's (i,j)=(row,col)
+            for dj, di in _SPRING_OFFSETS:  # (di_row, di_col) in osc_transport's (i,j)=(row,col)
                 nj, ni = j + dj, i + di
                 if nj >= H or ni >= W:
                     continue
@@ -166,50 +204,54 @@ def _spring_params(masses, stiffnesses, damping, classes, dimX, dimY,
     return node_mass, pairs, np.array(K_list), np.array(C_list)
 
 
+def grid_dims(config):
+    """(dimX, dimY) as SonoBox itself derives them: dimY comes from
+    sum(numNodesPerLayer) (ModelUtils.pde:183,202), NOT from geometry.dy."""
+    geo = config["geometry"]
+    return int(geo["dx"]), int(np.sum(geo["numNodesPerLayer"]))
+
+
 def extract_real_system(sequence_folder, num_nodes_x=5, num_nodes_y=60, ranges="SETUP_SPLINES"):
-    """Build a System with real per-node mass and real per-spring
-    stiffness/damping for `sequence_folder`, plus the per-node/per-spring
-    tissue-class arrays (for a future trainable region field). Grid/springs
-    topology itself still comes from build_system (same generation as a
-    uniform-parameter System) -- only the per-node/per-spring VALUES differ.
+    """Compute real per-node mass and real per-spring stiffness/damping for
+    `sequence_folder`, plus the per-node/per-spring tissue-class arrays. The
+    grid/spring topology itself is NOT computed here -- it's fully determined
+    by the config, which is exported alongside; only the per-node/per-spring
+    VALUES need a live session to recover.
     """
     session, initial_data, geometry, model_setup = _setup_session(
         sequence_folder, num_nodes_x, num_nodes_y, ranges)
 
-    base_sys = build_system(model_setup.sound_model_config)
-    dimX, dimY, dimZ = base_sys.dims
-    assert dimZ == 1
+    config = model_setup.sound_model_config
+    dimX, dimY = grid_dims(config)
+    interaction = str(config["geometry"]["interactionType"]).upper()
+    if interaction not in _SUPPORTED_INTERACTIONS:
+        raise ValueError(
+            f"interactionType {interaction!r} generates springs at offsets "
+            f"set_sonification_params never addresses, so a per-spring export would be "
+            f"incomplete. Supported: {_SUPPORTED_INTERACTIONS}."
+        )
 
     classes = model_setup.patch_centers_class.reshape((num_nodes_y, num_nodes_x))
     node_mass, spring_pairs, springs_K, springs_C = _spring_params(
         model_setup.masses, model_setup.stiffnesses, model_setup.damping, classes, dimX, dimY,
     )
 
-    # Real per-spring K/C, indexed to match build_system's own spring
-    # ordering (springs_i/springs_j) rather than the order _spring_params
-    # happened to produce them in.
-    pair_to_kc = {p: (k, c) for p, k, c in zip(spring_pairs, springs_K, springs_C)}
-    real_K = np.empty(len(base_sys.springs_i))
-    real_C = np.empty(len(base_sys.springs_i))
-    for idx, (a, b) in enumerate(zip(base_sys.springs_i, base_sys.springs_j)):
-        k, c = pair_to_kc[(int(a), int(b))]
-        real_K[idx] = k
-        real_C[idx] = c
-
     node_class = np.empty(dimX * dimY, dtype=int)
     for j in range(num_nodes_y):
         for i in range(num_nodes_x):
             node_class[i * dimY + j] = classes[j, i]
-    spring_class = node_class[base_sys.springs_i]  # class of the "from" endpoint, matching cid in _spring_params
+    # Class of the "from" endpoint, matching cid in _spring_params.
+    spring_class = np.array([node_class[a] for a, _ in spring_pairs], dtype=int)
 
-    real_sys = System(
-        dims=base_sys.dims, spacing=base_sys.spacing, pos0=base_sys.pos0,
-        inv_mass=1.0 / node_mass, ground=base_sys.ground,
-        springs_i=base_sys.springs_i, springs_j=base_sys.springs_j, springs_L0=base_sys.springs_L0,
-        springs_K=real_K, springs_C=real_C, friction=base_sys.friction,
-        drivers=base_sys.drivers, listeners=base_sys.listeners, node_index=base_sys.node_index,
-    )
-    return real_sys, node_class, spring_class, session, initial_data, model_setup
+    return {
+        "config": config,
+        "node_mass": node_mass,
+        "spring_pairs": np.array(spring_pairs, dtype=int),
+        "springs_K": springs_K,
+        "springs_C": springs_C,
+        "node_class": node_class,
+        "spring_class": spring_class,
+    }, session, initial_data
 
 
 def extract_excitation(sequence_folder, session, initial_data, sample_rate=44100,
@@ -219,8 +261,8 @@ def extract_excitation(sequence_folder, session, initial_data, sample_rate=44100
     frame that had a detected needle, force held via zero-order-hold at the
     real sonification_rate between frames (see module docstring).
 
-    Reuses session.process_frame_once (pipeline/base.py:1203-1310) directly
-    -- the exact per-frame computation (needle tracking, class detection,
+    Reuses session.process_frame_once (pipeline/base.py) directly -- the
+    exact per-frame computation (needle tracking, class detection,
     compute_node_magnitudes, the class-change 2x multiplier) a real session
     runs, rather than reimplementing it. What's approximated is tick
     *timing* (nominal frame i at i * headless_frame_period_s, then held for
@@ -261,3 +303,65 @@ def extract_excitation(sequence_folder, session, initial_data, sample_rate=44100
             events.append((sample_index, force_per_row))
 
     return events, tick_period
+
+
+def export(sequence_folder, out_dir, num_nodes_x=5, num_nodes_y=60, ranges="SETUP_SPLINES",
+           sample_rate=44100):
+    """Run both reconstructions and write the artifact. Returns `out_dir`."""
+    system, session, initial_data = extract_real_system(
+        sequence_folder, num_nodes_x=num_nodes_x, num_nodes_y=num_nodes_y, ranges=ranges)
+    events, tick_period = extract_excitation(
+        sequence_folder, session, initial_data, sample_rate=sample_rate)
+
+    if not events:
+        raise ValueError(
+            f"No excitation events reconstructed from {sequence_folder!r} — the needle was "
+            f"never detected in any frame, so there is nothing to fit against."
+        )
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / "son_config.json").write_text(json.dumps(system["config"], indent=4))
+    np.savez(
+        out_dir / "real_config.npz",
+        node_mass=system["node_mass"],
+        spring_pairs=system["spring_pairs"],
+        springs_K=system["springs_K"],
+        springs_C=system["springs_C"],
+        node_class=system["node_class"],
+        spring_class=system["spring_class"],
+        excitation_sample_index=np.array([idx for idx, _ in events], dtype=np.int64),
+        excitation_forces=np.stack([f for _, f in events]),
+        tick_period=tick_period,
+        sonification_rate=session.sonification_rate,
+        num_nodes_x=num_nodes_x,
+        num_nodes_y=num_nodes_y,
+    )
+    return out_dir
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("sequence_folder", help="OCT B-scan sequence folder to reconstruct")
+    p.add_argument("--out", required=True, help="output directory for son_config.json + real_config.npz")
+    p.add_argument("--num_nodes_x", type=int, default=5)
+    p.add_argument("--num_nodes_y", type=int, default=60)
+    p.add_argument("--ranges", default="SETUP_SPLINES")
+    p.add_argument("--sample_rate", type=int, default=44100)
+    args = p.parse_args()
+
+    out_dir = export(
+        args.sequence_folder, args.out,
+        num_nodes_x=args.num_nodes_x, num_nodes_y=args.num_nodes_y,
+        ranges=args.ranges, sample_rate=args.sample_rate,
+    )
+    data = np.load(out_dir / "real_config.npz")
+    print(f"wrote {out_dir}")
+    print(f"  {len(data['node_mass'])} nodes, {len(data['springs_K'])} springs, "
+          f"{len(data['excitation_sample_index'])} excitation events "
+          f"({data['excitation_sample_index'][-1] / args.sample_rate:.1f}s)")
+    print(f"  load it with diff_spring_mass's real_config.load_real_config({str(out_dir)!r})")
+
+
+if __name__ == "__main__":
+    main()

@@ -4,8 +4,8 @@ to SonoBox over OSC. These check OSCTransport forwards to the right OSC
 address/args on transport.osc_raw_client.OSC_Transmitt_Process's underlying
 python-osc client — not the per-node mass/spring combination math itself,
 which is exercised (as a pure function, independent of OSC) by
-diff_spring_mass.real_config's mirrored `_spring_params` and
-test_diff_spring_mass_real_config.py.
+scripts/export_real_config.py's mirrored `_spring_params` and
+test_export_real_config.py.
 """
 from unittest.mock import patch
 

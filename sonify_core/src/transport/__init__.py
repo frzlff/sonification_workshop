@@ -11,7 +11,7 @@ pipeline/base.py, pipeline/loop.py, and ioct_sonification.py depend on.
     onnx_segmentation.py   OnnxSegmentationBackend — the ONNX B-scan model.
 
 Swapping in a different sound engine (e.g. the differentiable JAX physics
-engine in diff_spring_mass/) or segmentation model means adding a new
+engine in the diff_spring_mass repo) or segmentation model means adding a new
 class here that implements the matching Protocol and passing an instance of
 it in — pipeline code never imports a concrete adapter itself.
 """
