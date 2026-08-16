@@ -42,6 +42,7 @@ sonify_core/runs_old
 processing_sonobox/macos-aarch64
 flowfeat
 sonify_core/cluster_analysis_b_i14_20251120_135303
+sonify_core/test/artifacts
 sonify_core/debug_params.png
 lite-tracker
 sonify_core/lite_tracker
